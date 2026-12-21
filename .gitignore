@@ -1,0 +1,23 @@
+# 依赖
+node_modules/
+
+# 构建产物
+launcher/bin/
+launcher/obj/
+*.exe
+*.dll
+*.pdb
+*.apk
+
+# 数据 / 缓存 / 运行时（本地运行产生，不入库）
+appdata/
+runtime/
+_inspect/
+_fmt_test/
+.screenshots/
+.trae-html-share-packages/
+Pixcall-1.0.56-android/
+
+# 日志与临时文件
+*.log
+*.tmp
