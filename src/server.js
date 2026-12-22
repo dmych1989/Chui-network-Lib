@@ -83,6 +83,62 @@ function isLocalReq(req) {
   return a === '127.0.0.1' || a === '::1' || a === '::ffff:127.0.0.1';
 }
 
+// 共享：主机对单个文件/文件夹点击共享（文件夹含子树）；局域网用户对共享项可编辑保存（文本内容），删除始终禁止
+function fileLanEditable(f) {
+  if (!f) return false;
+  if (f.shared) return true;
+  let fid = f.folderId, n = 0;
+  while (fid && n++ < 100) {
+    const fd = state.folders.find(x => x.id === fid);
+    if (!fd) break;
+    if (fd.shared) return true;
+    if (fid === 'root') break;
+    fid = fd.parentId;
+  }
+  return false;
+}
+
+// 本地删除同步：外部（资源管理器）删掉的文件/文件夹，在拉取 /api/state 时核对存在性并从库移除（3 秒节流）
+let _lastSweep = 0;
+function sweepMissingFiles() {
+  const now = Date.now();
+  if (now - _lastSweep < 3000) return;
+  _lastSweep = now;
+  let changed = false;
+  // 文件：物理文件不存在 → 移除条目（回收站条目不动）
+  const alive = [];
+  for (const f of state.files) {
+    if (f.trashed) { alive.push(f); continue; }
+    let ok = true;
+    try { ok = fs.existsSync(path.join(FILES_DIR, f.path)); } catch {}
+    if (ok) alive.push(f);
+    else {
+      changed = true;
+      try { fs.unlinkSync(path.join(THUMBS_DIR, f.id + '.webp')); } catch {}
+    }
+  }
+  if (changed) state.files = alive;
+  // 文件夹：标准库下实体目录被删 → 移除该文件夹及其全部子孙（含归属文件）
+  if (LIB_MODE === 'standard') {
+    const gone = new Set();
+    for (const fd of state.folders) {
+      if (fd.id === 'root') continue;
+      try { if (!fs.existsSync(path.join(FILES_DIR, folderRelPath(fd.id)))) gone.add(fd.id); } catch {}
+    }
+    if (gone.size) {
+      let ch = true;
+      while (ch) {
+        ch = false;
+        for (const fd of state.folders) if (gone.has(fd.parentId) && !gone.has(fd.id)) { gone.add(fd.id); ch = true; }
+      }
+      state.folders = state.folders.filter(fd => !gone.has(fd.id));
+      state.files = state.files.filter(f => !gone.has(f.folderId));
+      changed = true;
+    }
+  }
+  if (changed) saveState();
+}
+
 // ---------- 状态 ----------
 const DEFAULT_STATE = {
   settings: {
@@ -223,6 +279,7 @@ async function runBatches(items, job, handler, batchSize) {
   }
 }
 // 提取 Windows 系统默认文件类型图标（外壳图标）→ PNG
+// 优先 IShellItemImageFactory 取 256px 大图标（网页「大图标」展示需要高分辨率），失败回退 ExtractAssociatedIcon
 function extractShellIcon(srcPath, outPath) {
   return new Promise(resolve => {
     try {
@@ -230,14 +287,33 @@ function extractShellIcon(srcPath, outPath) {
       const q = s => String(s).replace(/'/g, "''");
       const script = [
         'Add-Type -AssemblyName System.Drawing',
-        `$i = [System.Drawing.Icon]::ExtractAssociatedIcon('${q(srcPath)}')`,
-        'if ($i) {',
-        '  $b = $i.ToBitmap()',
+        'Add-Type -TypeDefinition @"',
+        'using System; using System.Runtime.InteropServices;',
+        'public class IcSh {',
+        '  [StructLayout(LayoutKind.Sequential)] public struct SIZE { public int cx; public int cy; }',
+        '  delegate int GD(IntPtr t, SIZE s, uint f, out IntPtr h);',
+        '  [DllImport("shell32.dll", CharSet=CharSet.Unicode, PreserveSig=false)] static extern void SHCreateItemFromParsingName(string p, IntPtr b, [In] ref Guid r, out IntPtr o);',
+        '  [DllImport("ole32.dll")] public static extern int CoInitializeEx(IntPtr p, uint c);',
+        '  public static IntPtr Get(string p, int w, int h, uint f) {',
+        '    CoInitializeEx(IntPtr.Zero, 2);',
+        '    Guid i1 = new Guid("43826d1e-e718-42ee-bc55-a1e261c37bfe"); IntPtr it;',
+        '    SHCreateItemFromParsingName(p, IntPtr.Zero, ref i1, out it);',
+        '    Guid i2 = new Guid("bcc18b79-ba16-442f-80c4-8a59c30c463b"); IntPtr fa;',
+        '    int hr = Marshal.QueryInterface(it, ref i2, out fa); if (hr < 0) return IntPtr.Zero;',
+        '    IntPtr vt = Marshal.ReadIntPtr(fa); IntPtr fp = Marshal.ReadIntPtr(vt, 3 * IntPtr.Size);',
+        '    var d = (GD)Marshal.GetDelegateForFunctionPointer(fp, typeof(GD)); IntPtr hb;',
+        '    hr = d(fa, new SIZE { cx = w, cy = h }, f, out hb); Marshal.Release(fa); Marshal.Release(it);',
+        '    return hr < 0 ? IntPtr.Zero : hb;',
+        '  } }',
+        '"@',
+        `$h = [IcSh]::Get('${q(srcPath)}', 256, 256, 0)`,   // 0 = 默认（取最佳图标/缩略图，最大 256px）
+        'if ($h -ne [IntPtr]::Zero) { $b = [System.Drawing.Image]::FromHbitmap($h) } else {',
+        `  $i = [System.Drawing.Icon]::ExtractAssociatedIcon('${q(srcPath)}')`,
+        '  if (-not $i) { exit 1 }; $b = $i.ToBitmap(); $i.Dispose() }',
         `  $b.Save('${q(outPath)}', [System.Drawing.Imaging.ImageFormat]::Png)`,
-        '  $b.Dispose(); $i.Dispose();',
-        "  Write-Output 'OK'",
-        '}'
-      ].join('; ');
+        '  $b.Dispose()',
+        "  Write-Output 'OK'"
+      ].join('\n');
       const child = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], { windowsHide: true });
       let out = '';
       child.stdout.on('data', d => { out += d; });
@@ -248,6 +324,141 @@ function extractShellIcon(srcPath, outPath) {
   });
 }
 
+// ---------- .max（3ds Max）内嵌预览提取 ----------
+// .max 是 OLE 复合文档，保存时把视口预览图（BMP/DIB）写进 SummaryInformation 流的 PIDSI_THUMBNAIL(0x11)
+// 属性（VT_CF 剪贴画格式，前面带一小段头）。这里直接从文件里抠出预览图，不依赖 3ds Max 是否安装。
+function readCfbStream(filePath, streamName) {
+  const fd = fs.openSync(filePath, 'r');
+  try {
+    const hdr = Buffer.alloc(512);
+    fs.readSync(fd, hdr, 0, 512, 0);
+    if (hdr.readUInt32LE(0) !== 0xE011CFD0) return null;   // 不是 OLE 复合文档
+    const sectorSize = 1 << hdr.readUInt16LE(30);
+    const miniSize = 1 << hdr.readUInt16LE(32);
+    const firstDirSec = hdr.readUInt32LE(48);
+    const miniCutoff = hdr.readUInt32LE(56);
+    const firstMiniFatSec = hdr.readUInt32LE(60);
+    const fatSecs = [];
+    for (let i = 0; i < 109; i++) {
+      const v = hdr.readUInt32LE(76 + i * 4);
+      if (v === 0xFFFFFFFF || v === 0xFFFFFFFE) break;
+      fatSecs.push(v);
+    }
+    const secBuf = (s) => { const b = Buffer.alloc(sectorSize); fs.readSync(fd, b, 0, sectorSize, (s + 1) * sectorSize); return b; };
+    const fat = [];
+    for (const s of fatSecs) { const b = secBuf(s); for (let i = 0; i < sectorSize; i += 4) fat.push(b.readUInt32LE(i)); }
+    const chain = (start) => {
+      const parts = [];
+      let s = start;
+      while (s < 0xFFFFFFFA && parts.length < 200000) { parts.push(secBuf(s)); s = fat[s]; }
+      return Buffer.concat(parts);
+    };
+    const dir = chain(firstDirSec);
+    const entries = [];
+    for (let off = 0; off + 128 <= dir.length; off += 128) {
+      const type = dir.readUInt8(off + 66);
+      if (type === 0) continue;
+      const nameLen = dir.readUInt16LE(off + 64);
+      if (nameLen < 2) continue;
+      entries.push({
+        name: dir.subarray(off, off + nameLen - 2).toString('utf16le'), type,
+        start: dir.readUInt32LE(off + 116), size: Number(dir.readBigUInt64LE(off + 120))
+      });
+    }
+    // 属性集流名按 CFB 规范带 0x05 前缀
+    const target = entries.find(e => (e.name === streamName || e.name === '\u0005' + streamName) && e.type === 2);
+    if (!target || !target.size) return null;
+    if (target.size >= miniCutoff) return chain(target.start).subarray(0, target.size);
+    const root = entries.find(e => e.type === 5);
+    if (!root) return null;
+    const miniFat = [];
+    let ms = firstMiniFatSec;
+    while (ms < 0xFFFFFFFA) { const b = secBuf(ms); for (let i = 0; i < sectorSize; i += 4) miniFat.push(b.readUInt32LE(i)); ms = fat[ms]; }
+    const miniStream = chain(root.start);
+    const parts = [];
+    let s = target.start;
+    while (s < 0xFFFFFFFA && parts.length < 200000) { parts.push(miniStream.subarray(s * miniSize, (s + 1) * miniSize)); s = miniFat[s]; }
+    return Buffer.concat(parts).subarray(0, target.size);
+  } finally { fs.closeSync(fd); }
+}
+// 从属性集里找 VT_CF(0x47) 预览数据，再按签名抠出 PNG / JPEG / BMP / DIB
+function extractMaxPreviewImage(srcPath, outBase) {
+  const sum = readCfbStream(srcPath, 'SummaryInformation');
+  if (!sum || sum.length < 28 || sum.readUInt16LE(0) !== 0xFFFE) return null;
+  const cSections = sum.readUInt32LE(24);
+  for (let si = 0; si < cSections; si++) {
+    const secOff = sum.readUInt32LE(28 + si * 20 + 16);
+    const cProps = sum.readUInt32LE(secOff + 4);
+    for (let pi = 0; pi < cProps; pi++) {
+      const off = sum.readUInt32LE(secOff + 8 + pi * 8 + 4);
+      const p = secOff + off;
+      if (p + 12 > sum.length || sum.readUInt16LE(p) !== 0x0047) continue;   // VT_CF
+      // VT_CF 布局：type(4) + cbData(4) + clipformat(4) + 载荷(cbData-4)
+      const cbData = sum.readUInt32LE(p + 4);
+      const data = sum.subarray(p + 12, Math.min(sum.length, p + 8 + cbData));
+      for (let i = 0; i < data.length - 40; i++) {
+        if (data[i] === 0x89 && data[i + 1] === 0x50 && data[i + 2] === 0x4E && data[i + 3] === 0x47) {
+          fs.writeFileSync(outBase + '.png', data.subarray(i));
+          return outBase + '.png';
+        }
+        if (data[i] === 0xFF && data[i + 1] === 0xD8 && data[i + 2] === 0xFF) {
+          let end = data.length;
+          for (let j = i + 3; j < data.length - 1; j++) if (data[j] === 0xFF && data[j + 1] === 0xD9) { end = j + 2; break; }
+          fs.writeFileSync(outBase + '.jpg', data.subarray(i, end));
+          return outBase + '.jpg';
+        }
+        if (data[i] === 0x42 && data[i + 1] === 0x4D) {
+          const bfSize = data.readUInt32LE(i + 2), offBits = data.readUInt32LE(i + 10), biSize = data.readUInt32LE(i + 14);
+          if (bfSize > 100 && bfSize <= data.length - i && offBits >= 26 && offBits < 2000 && biSize >= 40) {
+            fs.writeFileSync(outBase + '.bmp', data.subarray(i, i + bfSize));
+            return outBase + '.bmp';
+          }
+        }
+        if (data.readUInt32LE(i) === 40 && data.readUInt16LE(i + 12) === 1 && [4, 8, 16, 24, 32].includes(data.readUInt16LE(i + 14))
+          && data.readUInt32LE(i + 4) > 4 && data.readUInt32LE(i + 4) < 8192
+          && data.readInt32LE(i + 8) !== 0 && Math.abs(data.readInt32LE(i + 8)) < 8192) {
+          // 裸 DIB（BITMAPINFOHEADER）：包一层 BMP 文件头另存
+          const bitCount = data.readUInt16LE(i + 14);
+          const colors = data.readUInt32LE(i + 32) || (bitCount <= 8 ? 1 << bitCount : 0);
+          const offBits = 14 + 40 + colors * 4;
+          const rest = data.subarray(i);
+          const bmp = Buffer.alloc(14 + rest.length);
+          bmp.write('BM', 0, 'latin1');
+          bmp.writeUInt32LE(bmp.length, 2);
+          bmp.writeUInt32LE(offBits, 10);
+          rest.copy(bmp, 14);
+          fs.writeFileSync(outBase + '.bmp', bmp);
+          return outBase + '.bmp';
+        }
+      }
+    }
+  }
+  return null;
+}
+// sharp 不解 BMP：手动解 BI_RGB 24/32bpp（含顶向下负高度）为 RGB 原始像素
+function bmpToRawRgb(buf) {
+  if (buf.length < 54 || buf.toString('latin1', 0, 2) !== 'BM') return null;
+  const o = 14 + buf.readUInt32LE(14) - 40;   // 跳过扩展头（biSize>40 时）
+  const width = buf.readInt32LE(18), hRaw = buf.readInt32LE(22);
+  const planes = buf.readUInt16LE(26), bitCount = buf.readUInt16LE(28), compression = buf.readUInt32LE(30);
+  const offBits = buf.readUInt32LE(10);
+  const height = Math.abs(hRaw);
+  if (planes !== 1 || compression !== 0 || ![24, 32].includes(bitCount) || !width || !height || width * height > 64e6) return null;
+  const bpp = bitCount / 8;
+  const rowSize = Math.floor((bitCount * width + 31) / 32) * 4;
+  if (offBits + rowSize * height > buf.length + 3) return null;
+  const out = Buffer.alloc(width * height * 3);
+  const topDown = hRaw < 0;
+  for (let y = 0; y < height; y++) {
+    const srcRow = offBits + (topDown ? y : height - 1 - y) * rowSize;
+    const dstRow = y * width * 3;
+    for (let x = 0; x < width; x++) {
+      const s = srcRow + x * bpp, d = dstRow + x * 3;
+      out[d] = buf[s + 2]; out[d + 1] = buf[s + 1]; out[d + 2] = buf[s];   // BGR → RGB
+    }
+  }
+  return { data: out, width, height };
+}
 function libDirOf(lib) {
   // 资源库目录：支持自定义位置（lib.dir），默认在 appdata/libs/<id>
   return (lib && lib.dir) ? lib.dir : path.join(LIBS_DIR, lib.id);
@@ -671,7 +882,7 @@ const IGNORE_RE = /(^|[\\/])(\.[^\\/]*|node_modules)([\\/]|$)|^~\$|(\.backup|\.b
 const DEFAULT_IGNORE_RULES = [
   'node_modules', '~$*', '*.bak', '*.swp', '*.tmp', '*.temp',
   '*.dwl', '*.dwl2', '*.json', '*.db', '*.py', '*.ps1', '*.dll', '*.mermaid', '*.pdb',
-  '*.strings', '*.js', '*.pyd', '*.glb', '*.css', '*.baml', '*.cs', '*.editorconfig',
+  '*.strings', '*.js', '*.pyd', '*.css', '*.baml', '*.cs', '*.editorconfig',
   '*.cache', '*.resources', '*.log', '*.pyc', '*.isl', '*.ts', '*.yml', '*.proto', '*.tsx', '*.iss'
 ];
 
@@ -1132,6 +1343,10 @@ const EXT_TOOL_DEFS = {
   minicad: {
     path: 'D:\\GitHub\\CADMcp\\MiniCAD\\out\\debug\\tests\\MiniCADDwgInspect.exe',
     desc: 'MiniCAD 内核无头转换（MiniCADDwgInspect --convert）：DWG/DXF 按输出扩展名互转，支撑 DWG 在线出图'
+  },
+  apexdesk: {
+    path: 'D:\\Program Files\\apexdesk-1.2.0-windows-x86_64\\ApexDesk.exe',
+    desc: 'ApexDesk 开源办公套件无头 CLI（apexdesk convert --to pdf）：docx/odt/ods/odp/rtf/wps 等文档真渲染出图'
   }
 };
 function getExternalTool(name) {
@@ -1193,6 +1408,32 @@ function runExt(cmd, args, timeoutMs) {
 // 启动后后台预热外部工具探测（不阻塞启动，结果持久化到 config.externalTools）
 setTimeout(() => { try { for (const n of Object.keys(EXT_TOOL_DEFS)) getExternalTool(n); saveConfig(); } catch {} }, 2000);
 
+// ---------- CAD 预览预热（DWG/DXF 矢量预览生成昂贵：MiniCAD 转换 + ezdxf 出图可达分钟级） ----------
+// 启动后后台把缺失的矢量预览（.cad.svg）补齐，浏览时直接命中缓存秒开；按各库 ALS 上下文执行
+function warmCadPreviews() {
+  const ctxs = new Map();
+  for (const [id, ctx] of libCtxById) ctxs.set(id, ctx);
+  if (defaultCtx && defaultCtx.state && ![...ctxs.values()].includes(defaultCtx)) ctxs.set(defaultCtx.id || '__default', defaultCtx);
+  for (const ctx of ctxs.values()) {
+    if (!ctx.state || !ctx.PREVIEWS_DIR) continue;
+    const files = ctx.state.files.filter(f => !f.trashed && ['dxf', 'dwg'].includes((f.ext || '').toLowerCase()));
+    if (!files.length) continue;
+    (async () => {
+      let made = 0;
+      for (const f of files) {
+        const svg = path.join(ctx.PREVIEWS_DIR, f.id + '.cad.svg');
+        try {
+          if (fs.existsSync(svg) && fs.statSync(svg).size > 0) continue;
+          await new Promise(r => ALS.run(ctx, () => { void makePreview(f).then(() => r(), () => r()); }));
+          made++;
+        } catch {}
+      }
+      console.log('[cad-warm]', ctx.id || 'default', '预览预热完成：补齐', made, '/', files.length);
+    })();
+  }
+}
+setTimeout(warmCadPreviews, 12000);
+
 // ---------- pdfcraft-cli PDF 增强：按页渲染 PNG / 提取阅读顺序文本 ----------
 async function pdfRenderPage(src, page, dpi, outPng) {
   const t = getExternalTool('pdfcraft');
@@ -1217,6 +1458,61 @@ async function pdfExtractText(src, page) {
     } catch { return null; }
   });
 }
+// ---------- ApexDesk 文档转 PDF + 按页出图（docx/odt/ods/odp/rtf/wps 等 Office 文档真渲染） ----------
+// ApexDesk（开源办公套件）自带无头 CLI：apexdesk convert FILE --to pdf；转 PDF 后借 pdfcraft 逐页出图，
+// 版式/图片/表格像素级还原（实测 docx 中文完美；pptx 中文缺字，故 pptx/ppt 仍走 PowerPoint COM 主链）
+const DOC_PAGE_EXTS = new Set(['docx', 'doc', 'dotx', 'dotm', 'odt', 'fodt', 'rtf', 'wps', 'et', 'ods', 'odp']);
+async function apexConvertPdf(src, outPdf) {
+  const t = getExternalTool('apexdesk');
+  if (!t || !t.available) return false;
+  return extSlot(async () => {
+    try {
+      const r = await runExt(t.path, ['convert', src, '--to', 'pdf', '-o', outPdf, '-f'], 300000);
+      return r.code === 0 && fs.existsSync(outPdf) && fs.statSync(outPdf).size > 0;
+    } catch { return false; }
+  });
+}
+async function pdfPageCount(pdf) {
+  const t = getExternalTool('pdfcraft');
+  if (!t || !t.available) return 0;
+  try {
+    const r = await runExt(t.path, ['info', pdf], 60000);
+    if (r.code !== 0) return 0;
+    return JSON.parse(r.out).pages || 0;
+  } catch { return 0; }
+}
+const docPdfJobs = new Map();   // 同文件并发请求合流到同一次转换
+async function ensureDocPdf(file) {
+  // 转 PDF 结果按源 mtime 缓存：PREVIEWS_DIR/<id>.doc.pdf
+  const pdf = path.join(PREVIEWS_DIR, file.id + '.doc.pdf');
+  const stamp = pdf + '.stamp';
+  const src = path.join(FILES_DIR, file.path);
+  const mtime = String((await fsp.stat(src)).mtimeMs);
+  if (fs.existsSync(pdf) && fs.existsSync(stamp) && fs.readFileSync(stamp, 'utf8') === mtime && fs.statSync(pdf).size > 0) return pdf;
+  if (docPdfJobs.has(file.id)) return docPdfJobs.get(file.id);
+  const job = (async () => {
+    const tmp = pdf + '.tmp.pdf';
+    forceUnlink(tmp);
+    const ok = await apexConvertPdf(src, tmp);
+    if (!ok) throw new Error('文档转 PDF 失败');
+    forceUnlink(pdf);
+    await fsp.rename(tmp, pdf);
+    await fsp.writeFile(stamp, mtime);
+    return pdf;
+  })();
+  docPdfJobs.set(file.id, job);
+  try { return await job; } finally { docPdfJobs.delete(file.id); }
+}
+async function ensureDocPagePng(file, pageNo) {
+  // 单页 PNG 按需出图并缓存：PREVIEWS_DIR/<id>.docpages/p<nnn>.png
+  const dir = path.join(PREVIEWS_DIR, file.id + '.docpages');
+  const out = path.join(dir, 'p' + String(pageNo).padStart(3, '0') + '.png');
+  if (fs.existsSync(out) && fs.statSync(out).size > 0) return out;
+  const pdf = await ensureDocPdf(file);
+  await fsp.mkdir(dir, { recursive: true });
+  if (await pdfRenderPage(pdf, pageNo, 110, out)) return out;
+  return null;
+}
 // 页码范围解析：'1-3,5' / 2 / [1,3] → [1,2,3,5]（空则 null = 全部）
 function parsePageSpec(spec, pageCount) {
   if (spec === undefined || spec === null || spec === '') return null;
@@ -1235,7 +1531,7 @@ function parsePageSpec(spec, pageCount) {
 }
 
 // ---------- solidcraft-cli 3D 转换：STEP/IGES/3MF → glTF（CLI 不支持 glTF 导出时降级 STL 网格） ----------
-const MODEL3D_CONV_EXTS = new Set(['step', 'stp', 'iges', 'igs', '3mf']);
+const MODEL3D_CONV_EXTS = new Set(['step', 'stp', 'iges', 'igs', '3mf', 'fcstd', '3dm']);
 let gltfExportSupported = undefined;   // 每进程探测一次 glTF 导出能力，避免反复空跑
 async function runSolidcraftConvert(src, outBase) {
   // 依次尝试 glTF / STL；返回 { path, format } 或 null
@@ -1260,7 +1556,7 @@ async function convertEntryModel3d(f) {
   // 条目 → 缓存于 PREVIEWS_DIR/{id}.gltf|.stl；源文件更新（mtime/size）后重新生成
   const src = path.join(FILES_DIR, f.path);
   if (!fs.existsSync(src)) throw new Error('源文件不存在');
-  if (!MODEL3D_CONV_EXTS.has((f.ext || '').toLowerCase())) throw new Error('不支持的 3D 源格式（支持 step/stp/iges/igs/3mf）');
+  if (!MODEL3D_CONV_EXTS.has((f.ext || '').toLowerCase())) throw new Error('不支持的 3D 源格式（支持 step/stp/iges/igs/3mf/fcstd/3dm）');
   const srcStat = fs.statSync(src);
   for (const fmt of ['gltf', 'stl']) {
     const out = path.join(PREVIEWS_DIR, f.id + '.' + fmt);
@@ -1409,6 +1705,7 @@ from ezdxf import bbox
 from ezdxf.addons.drawing import RenderContext, Frontend
 from ezdxf.addons.drawing.svg import SVGBackend
 from ezdxf.addons.drawing.layout import Page, Units
+from ezdxf.addons.drawing.config import Configuration, ColorPolicy, BackgroundPolicy
 
 doc = ezdxf.readfile(sys.argv[1])
 # MiniCAD DWG→DXF 可能丢 Model 布局表项（实体仍在 *Model_Space 块里）：
@@ -1417,18 +1714,18 @@ doc = ezdxf.readfile(sys.argv[1])
 def _cnt(lay):
     try: return len(list(lay))
     except Exception: return -1
-msp = None
+msp, is_model = None, False
 try:
     _m = doc.modelspace()
     if _cnt(_m) > 0:
-        msp = _m
+        msp, is_model = _m, True
 except Exception:
     pass
 if msp is None:
     try:
         _b = doc.blocks.get('*Model_Space')
         if _b is not None and _cnt(_b) > 0:
-            msp = _b
+            msp, is_model = _b, True
     except Exception:
         pass
 if msp is None:
@@ -1466,8 +1763,13 @@ for e in doc.entitydb.values():
             e.text = _dec(e.text)
     except Exception:
         pass
+# 配色对齐 CAD 软件显示：模型空间深底、7 号色黑→白（COLOR_SWAP_BW），图纸空间白底黑线
+if is_model:
+    _cfg = Configuration(color_policy=ColorPolicy.COLOR_SWAP_BW, background_policy=BackgroundPolicy.MODELSPACE, circle_approximation_count=48)
+else:
+    _cfg = Configuration(color_policy=ColorPolicy.COLOR, background_policy=BackgroundPolicy.PAPERSPACE, circle_approximation_count=48)
 backend = SVGBackend()
-Frontend(RenderContext(doc), backend).draw_layout(msp)
+Frontend(RenderContext(doc), backend, config=_cfg).draw_layout(msp)
 try:
     ext = bbox.extents(msp)
     w, h = (ext.size.x, ext.size.y) if ext.has_data else (0.0, 0.0)
@@ -1479,7 +1781,12 @@ elif w >= h:
     page = Page(2400, max(1, round(2400 * h / w)), units=Units.px)
 else:
     page = Page(max(1, round(2400 * w / h)), 2400, units=Units.px)
-open(sys.argv[2], 'w', encoding='utf-8').write(backend.get_string(page))
+_svg = backend.get_string(page)
+if is_model:
+    # 模型空间深底：纯黑实体翻白（同 AutoCAD 模型空间黑→白显示）。COLOR_SWAP_BW 只翻 ACI7，
+    # 真彩色黑（true color 000000）不翻，深底上会隐形，这里统一兜底
+    _svg = re.sub(r'#0{6}', '#ffffff', _svg, flags=re.I)
+open(sys.argv[2], 'w', encoding='utf-8').write(_svg)
 `;
 async function renderDxfSvg(src, outSvg) {
   try {
@@ -1537,7 +1844,7 @@ async function makeThumbNow(file) {
   forceUnlink(thumbPath);
   const src = path.join(FILES_DIR, file.path);
   if (!fs.existsSync(src)) return false;
-  // CAD 图纸（DXF 直接出图；DWG 先经 MiniCAD 内核离线转 DXF）→ 400px webp
+  // CAD 图纸（DXF 直接出图；DWG 先经 MiniCAD 内核离线转 DXF）→ 400px webp + 矢量预览缓存
   if (['dxf', 'dwg'].includes((file.ext || '').toLowerCase())) {
     const tmpDxf = thumbPath + '.from.dxf';
     const cad = await cadRenderSource(file, src, tmpDxf);
@@ -1546,6 +1853,11 @@ async function makeThumbNow(file) {
       const ok = await renderDxfSvg(cad.dxf, tmp);
       if (cad.tmp) fsp.unlink(cad.tmp).catch(() => {});
       if (ok) {
+        // 同一份 SVG 产物存为矢量预览缓存（浏览器任意放大都清晰），缩略图再从它光栅化
+        try {
+          const cadSvg = path.join(PREVIEWS_DIR, file.id + '.cad.svg');
+          if (!(fs.existsSync(cadSvg) && fs.statSync(cadSvg).size > 0)) fs.copyFileSync(tmp, cadSvg);
+        } catch {}
         try {
           await sharp(tmp).rotate().resize(400, 400, { fit: 'inside', withoutEnlargement: true }).webp({ quality: 78 }).toFile(thumbPath);
           fsp.unlink(tmp).catch(() => {});
@@ -1553,6 +1865,36 @@ async function makeThumbNow(file) {
         } catch {}
         try { fs.renameSync(tmp, thumbPath); return true; } catch {}
       }
+    }
+  }
+  // 3ds Max 场景文件：OLE SummaryInformation 内嵌预览图 → 缩略图（不依赖 3ds Max 安装）
+  if ((file.ext || '').toLowerCase() === 'max') {
+    const tmpBase = thumbPath + '.maxprev';
+    const img = extractMaxPreviewImage(src, tmpBase);
+    if (img) {
+      try {
+        if (img.endsWith('.bmp')) {
+          const raw = bmpToRawRgb(fs.readFileSync(img));
+          if (!raw) return false;
+          await sharp(raw.data, { raw: { width: raw.width, height: raw.height, channels: 3 } })
+            .resize(400, 400, { fit: 'inside', withoutEnlargement: true }).webp({ quality: 78 }).toFile(thumbPath);
+        } else {
+          await sharp(img).rotate().resize(400, 400, { fit: 'inside', withoutEnlargement: true }).webp({ quality: 78 }).toFile(thumbPath);
+        }
+        fsp.unlink(img).catch(() => {});
+        return true;
+      } catch (e) { console.error('thumb max fail', file.name, e.message); }
+      fsp.unlink(img).catch(() => {});
+    }
+    // 文件里没存预览图：用 3ds Max 外壳大图标当缩略图（与「大图标」风格一致，不留 MAX 文字占位）
+    const icoTmp = thumbPath + '.icotmp.png';
+    if (await extractShellIcon(src, icoTmp)) {
+      try {
+        await sharp(icoTmp).resize(400, 400, { fit: 'inside', withoutEnlargement: true }).webp({ quality: 82 }).toFile(thumbPath);
+        fsp.unlink(icoTmp).catch(() => {});
+        return true;
+      } catch {}
+      try { fs.renameSync(icoTmp, thumbPath); return true; } catch {}
     }
   }
   const rawExts = ['psd','ai','eps','sketch','fig','heic','heif','raw','cr2','nef','arw','dng','tif','tiff','svg','ico'];
@@ -1629,10 +1971,12 @@ const NEED_VID_CONV = ['ts', 'm2ts', 'mts', 'mpeg', 'mpg', 'rm', 'rmvb', 'vob', 
 async function makePreview(file) {
   const ext = (file.ext || '').toLowerCase();
   let out = null;
-  // CAD 图纸（DXF 直接出图；DWG 先经 MiniCAD 内核离线转 DXF）→ 全尺寸 webp
+  // CAD 图纸（DXF 直接出图；DWG 先经 MiniCAD 内核离线转 DXF）→ 矢量 SVG 预览
+  // 矢量输出任意放大都清晰（旧版 webp 光栅 4096px 放大即糊）；超大 SVG（文字烘轮廓可达几十 MB）回退 webp 防浏览器卡死
   if (ext === 'dxf' || ext === 'dwg') {
+    const cadSvg = path.join(PREVIEWS_DIR, file.id + '.cad.svg');
+    if (fs.existsSync(cadSvg) && fs.statSync(cadSvg).size > 0) return cadSvg;
     out = path.join(PREVIEWS_DIR, file.id + '.webp');
-    if (fs.existsSync(out) && fs.statSync(out).size > 0) return out;
     const src = path.join(FILES_DIR, file.path);
     const tmpDxf = out + '.from.dxf';
     const cad = await cadRenderSource(file, src, tmpDxf);
@@ -1642,6 +1986,10 @@ async function makePreview(file) {
       if (cad.tmp) fsp.unlink(cad.tmp).catch(() => {});
       if (ok) {
         try {
+          if (fs.statSync(tmp).size <= 30 * 1048576) {
+            fs.renameSync(tmp, cadSvg);
+            return cadSvg;
+          }
           await sharp(tmp).rotate().resize(4096, 4096, { fit: 'inside', withoutEnlargement: true }).webp({ quality: 88 }).toFile(out);
           fsp.unlink(tmp).catch(() => {});
           return out;
@@ -1733,7 +2081,9 @@ async function makePreview(file) {
     if (!ffmpegPath) return null;
     try {
       await runBin(ffmpegPath, ['-y', '-i', path.join(FILES_DIR, file.path),
-        '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23', '-c:a', 'aac', '-movflags', '+faststart', out]);
+        // -pix_fmt yuv420p 强制 8bit 4:2:0：qtrle/RGB/10bit 源默认会转成 yuv444p，
+        // 手机/平板硬解码器不支持 4:4:4，会「黑屏有声」；yuv420p 全平台硬解兼容
+        '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-movflags', '+faststart', out]);
       return fs.existsSync(out) && fs.statSync(out).size > 0 ? out : null;
     } catch (e) { console.error('preview video fail', file.name, e.message); return null; }
   }
@@ -2145,6 +2495,37 @@ async function extractPptx(filePath) {
   });
 }
 
+// ---------- PPT/PPTX 幻灯片图片导出（PowerPoint COM 真渲染） ----------
+// 旧版纯文本抽取排版错乱（文本框 z 序 ≠ 阅读序）；改用本机 PowerPoint 把每页导出成 PNG（像素级还原）
+// 按源文件 mtime 缓存到 PREVIEWS_DIR/<id>.pptslides/；同文件并发请求合流到同一次导出
+const pptExportJobs = new Map();
+async function ensurePptSlides(file) {
+  const dir = path.join(PREVIEWS_DIR, file.id + '.pptslides');
+  const stamp = path.join(dir, '.stamp');
+  const src = path.join(FILES_DIR, file.path);
+  const mtime = String((await fsp.stat(src)).mtimeMs);
+  const list = () => fs.readdirSync(dir).filter(n => /^slide_\d+\.png$/.test(n)).sort();
+  if (fs.existsSync(stamp) && fs.readFileSync(stamp, 'utf8') === mtime && fs.existsSync(dir)) return list();
+  if (pptExportJobs.has(file.id)) return pptExportJobs.get(file.id);
+  const job = (async () => {
+    await fsp.rm(dir, { recursive: true, force: true }).catch(() => {});
+    await fsp.mkdir(dir, { recursive: true });
+    const q = s => String(s).replace(/'/g, "''");
+    const ps = `$ErrorActionPreference='Stop';` +
+      `$pp=New-Object -ComObject PowerPoint.Application;` +
+      `try { $pr=$pp.Presentations.Open('${q(src)}',$true,$false,$false);` +
+      `try { $w=1280; $h=[int](1280*$pr.PageSetup.SlideHeight/$pr.PageSetup.SlideWidth);` +
+      `for($i=1;$i -le $pr.Slides.Count;$i++){ $o='${q(dir)}'+'\\slide_'+('{0:d3}' -f $i)+'.png'; $pr.Slides.Item($i).Export($o,'PNG',$w,$h) }` +
+      `Write-Output ('OK '+$pr.Slides.Count) }` +
+      `finally { $pr.Close() } } finally { $pp.Quit() }`;
+    await runPowerShell(ps, 600000);
+    await fsp.writeFile(stamp, mtime);
+    return list();
+  })();
+  pptExportJobs.set(file.id, job);
+  try { return await job; } finally { pptExportJobs.delete(file.id); }
+}
+
 // ---------- XLSX 表格提取（XLSX 预览插件） ----------
 // 旧版 .xls（BIFF/OLE 复合文档）不是 zip，需借本机 Excel COM 转成 .xlsx 再解析（按源文件 mtime 缓存）
 const XLS_CACHE_DIR = path.join(APPDATA, 'xls-cache');
@@ -2335,6 +2716,10 @@ const MCP_TOOLS = [
     limit: { type: 'number' }, cursor: { type: 'string' } }, required: ['hex'] } },
   { name: 'get_entry', description: 'Get full details of one entry by id.', inputSchema: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'] } },
   { name: 'get_entry_path', description: 'Get the absolute file path of one entry.', inputSchema: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'] } },
+  { name: 'download_file', description: 'Get direct download / preview URLs for any file in the library. Plain HTTP GET without auth, works from any machine in the same LAN (replace host with the server IP).', inputSchema: { type: 'object', properties: {
+    id: { type: 'string' }, host: { type: 'string', description: 'Server host or IP used to build the URL; default 127.0.0.1' } }, required: ['id'] } },
+  { name: 'read_file_base64', description: 'Read a file content as Base64 (any binary file: image / pdf / office...). Max 20MB; use download_file for bigger files.', inputSchema: { type: 'object', properties: {
+    id: { type: 'string' }, max_bytes: { type: 'number', description: 'Size limit in bytes, default 20MB, hard cap 20MB' } }, required: ['id'] } },
   { name: 'update_entry', description: 'Update entry fields (name / note / rating / color / favorite / hidden / folder_id / tags / url / copyright). hidden=true moves the entry into the privacy window.', inputSchema: { type: 'object', properties: {
     id: { type: 'string' }, name: { type: 'string' }, note: { type: 'string' }, rating: { type: 'number' },
     color: { type: 'string' }, favorite: { type: 'boolean' }, hidden: { type: 'boolean' }, folder_id: { type: 'string' }, tags: { type: 'array', items: { type: 'string' } },
@@ -2458,6 +2843,28 @@ async function mcpCallTool(name, a = {}) {
       const f = fById(a.id);
       if (!f) throw new Error('entry not found: ' + a.id);
       return { id: f.id, name: f.name, path: path.join(FILES_DIR, f.path) };
+    }
+    case 'download_file': {
+      const f = fById(a.id);
+      if (!f) throw new Error('entry not found: ' + a.id);
+      const host = String(a.host || '127.0.0.1').replace(/[^\w.\-:[\]]/g, '');
+      return {
+        id: f.id, name: f.name, size: f.size, ext: f.ext,
+        url: `http://${host}:${PORT}/api/raw/${f.id}`,
+        preview_url: `http://${host}:${PORT}/api/preview/${f.id}`,
+        thumb_url: `http://${host}:${PORT}/api/thumb/${f.id}`,
+        usage: 'HTTP GET the url to download the original file; no auth header needed (LAN read access).'
+      };
+    }
+    case 'read_file_base64': {
+      const f = fById(a.id);
+      if (!f) throw new Error('entry not found: ' + a.id);
+      const abs = path.join(FILES_DIR, f.path);
+      const max = Math.min(Math.max(1024, +a.max_bytes || 20 * 1024 * 1024), 20 * 1024 * 1024);
+      const st = await fsp.stat(abs);
+      if (st.size > max) throw new Error(`file too large (${st.size} bytes > ${max}); use download_file instead`);
+      const buf = await fsp.readFile(abs);
+      return { id: f.id, name: f.name, size: st.size, base64: buf.toString('base64') };
     }
     case 'update_entry': {
       const f = fById(a.id);
@@ -3198,7 +3605,12 @@ async function handleApi(req, res, url, sid) {
     const isOpenLocal = method === 'POST' && (p === '/api/open-local' || p === '/api/open');
     // 切换资源库只影响本会话（服务端多库会话），不改资料库内容——局域网只读也允许；创建库仍禁止
     const isLibSwitch = method === 'POST' && p === '/api/library/switch';
-    if (!(method === 'GET' || method === 'HEAD' || isViewedLog || isOpenLocal || isLibSwitch)) {
+    // 刷新文件夹信息（手机设置页「储存」）：按磁盘实况刷新库内文件/文件夹信息（保留标注）——只读动作，局域网也允许
+    const isLibRebuild = method === 'POST' && p === '/api/library/rebuild';
+    // 共享文件/文件夹（含子树）：局域网用户可编辑保存文本内容（.txt/.md 等）；删除/回收一律禁止
+    const mTxtSave = method === 'POST' ? p.match(/^\/api\/file\/([\w-]+)\/text$/) : null;
+    const isSharedTextSave = !!(mTxtSave && fileLanEditable(state.files.find(x => x.id === mTxtSave[1])));
+    if (!(method === 'GET' || method === 'HEAD' || isViewedLog || isOpenLocal || isLibSwitch || isLibRebuild || isSharedTextSave)) {
       return json(res, { error: '局域网只读访问，不能修改资料库' }, 403);
     }
   }
@@ -3330,6 +3742,7 @@ async function handleApi(req, res, url, sid) {
 
   // ---- 状态 ----
   if (p === '/api/state' && method === 'GET') {
+    sweepMissingFiles();   // 本地（资源管理器）删除同步：外部删掉的文件/文件夹即时从库里移除
     const out = Object.assign({}, state, { library: config.libs.find(l => l.id === ctxNow().id) || config.libs.find(l => l.id === config.current) });
     out.folders = state.folders.filter(f => !f.trashed);   // 废纸篓中的文件夹不出现在文件夹树
     out.lanReadOnly = !local;   // 局域网用户只读（本机为 false）
@@ -3376,7 +3789,7 @@ async function handleApi(req, res, url, sid) {
         state.settings[k] = b[k];
       }
     }
-    for (const k of ['theme', 'grayscale', 'showSubFolderEntries', 'foldersAlwaysOnTop', 'maxCellHeight', 'sort', 'sound', 'locale', 'dblAction', 'thumbMaxHeight', 'thumbGap', 'shortcuts', 'privacyPassword', 'ignoredDupKeys', 'filterRules', 'quickItems', 'showFolderCounts', 'leftHand', 'wheelMode', 'autoPlayGif', 'maxCacheSize', 'ignoreRules']) {
+    for (const k of ['theme', 'grayscale', 'showSubFolderEntries', 'foldersAlwaysOnTop', 'maxCellHeight', 'sort', 'sound', 'locale', 'dblAction', 'thumbMaxHeight', 'thumbGap', 'shortcuts', 'privacyPassword', 'ignoredDupKeys', 'filterRules', 'quickItems', 'showFolderCounts', 'leftHand', 'wheelMode', 'autoPlayGif', 'maxCacheSize', 'ignoreRules', 'semanticSearch', 'playOriginal', 'customAccent']) {
       if (k in b) state.settings[k] = b[k];
     }
     saveState();
@@ -3932,7 +4345,16 @@ async function handleApi(req, res, url, sid) {
     const b = await readBody(req);
     const f = state.files.find(x => x.id === b.id);
     if (f && process.platform === 'win32') {
-      exec(`start "" "${path.join(FILES_DIR, f.path).replace(/\//g, '\\')}"`, { windowsHide: true });
+      const abs = path.join(FILES_DIR, f.path).replace(/\//g, '\\');
+      // 选择打开方式：显示名映射到可执行命令（start 别名解析不了中文显示名）；
+      // 未映射的（UWP 照片/电影和电视等）回退系统默认应用
+      const APP_CMD = {
+        '记事本': 'notepad', '画图': 'mspaint',
+        'Visual Studio Code': 'code', 'Microsoft Edge': 'msedge', 'Trae': 'Trae'
+      };
+      const app = APP_CMD[String(b.app || '').trim()] || '';
+      const cmd = app ? `start "" "${app}" "${abs}"` : `start "" "${abs}"`;
+      exec(cmd, { windowsHide: true });
     }
     return json(res, { ok: true });
   }
@@ -3942,7 +4364,8 @@ async function handleApi(req, res, url, sid) {
     const k = (q.get('q') || '').trim();
     const field = q.get('field') || 'all';   // all=关键字 | filename=文件名 | tag=标签
     if (!k || !IDX) return json(res, { ok: true, files: [] });
-    const hits = IDX.query(k, field, 500);
+    // 语义搜索关闭（strict=1）：全部分词都命中才算命中；默认语义宽松（任一分词命中）
+    const hits = IDX.query(k, field, 500, !!q.get('strict'));
     const byId = new Map(state.files.map(f => [f.id, f]));
     const files = hits.map(h => byId.get(h.id)).filter(f => f && !f.trashed && !f.hidden);
     return json(res, { ok: true, files, scores: hits.map(h => +h.score.toFixed(4)) });
@@ -4022,7 +4445,8 @@ async function handleApi(req, res, url, sid) {
     if (!f) return ph();
     const ext = (f.ext || '').toLowerCase().replace(/[^a-z0-9]/g, '') || 'file';
     const cacheDir = path.join(THUMBS_DIR, '_icons');
-    const out = path.join(cacheDir, ext + '.png');
+    // 按文件 id 缓存：外壳给的是「缩略图或图标」（PPTX/DOCX 等每文件不同，如 PPT 首页预览），不能按扩展名共享
+    const out = path.join(cacheDir, f.id + '.png');
     if (fs.existsSync(out)) return serveFile(res, out, 'image/png');
     const ok = await extractShellIcon(path.join(FILES_DIR, f.path), out);
     if (ok && fs.existsSync(out)) return serveFile(res, out, 'image/png');
@@ -4042,7 +4466,8 @@ async function handleApi(req, res, url, sid) {
     const out = await makePreview(f);
     if (out) {
       const mime = out.endsWith('.png') ? 'image/png' : out.endsWith('.mp3') ? 'audio/mpeg'
-        : out.endsWith('.mp4') ? 'video/mp4' : out.endsWith('.webp') ? 'image/webp' : 'application/octet-stream';
+        : out.endsWith('.mp4') ? 'video/mp4' : out.endsWith('.webp') ? 'image/webp'
+        : out.endsWith('.svg') ? 'image/svg+xml' : 'application/octet-stream';
       return serveFile(res, out, mime, req);
     }
     // 转不动就回原文件（浏览器再试一次或报错，不影响其它格式）
@@ -4223,6 +4648,8 @@ async function handleApi(req, res, url, sid) {
         '/file/{id}/transform': { post: { summary: '图片变换（rotate/flip/flop/brightness）并重建缩略图' } },
         '/file/{id}/audio-cover': { post: { summary: '把音频内嵌封面设为缩略图' } },
         '/file/{id}/text': { get: { summary: '读取文本内容（?enc=utf-8|gbk，默认 utf-8）' }, post: { summary: '保存文本内容（Markdown 编辑器/文本编辑器）' } },
+        '/file/{id}/share': { post: { summary: '共享/取消共享文件（body {shared}，共享后局域网可编辑保存、不可删除）' } },
+        '/folders/{id}/share': { post: { summary: '共享/取消共享文件夹（含子树，body {shared}）' } },
         '/raw/{id}': { get: { summary: '下载/读取原始文件（支持 Range）' } },
         '/preview/{id}': { get: { summary: '获取转码预览（psd/tif/heic/wma/ts 等浏览器不支持的格式自动转 webp/png/mp3/mp4）' } },
         '/thumb/{id}': { get: { summary: '获取缩略图 webp（无缓存自动生成）' } },
@@ -4315,6 +4742,28 @@ async function handleApi(req, res, url, sid) {
     return json(res, { ok: true, size: f.size });
   }
 
+  // ---- 共享设置（仅主机）：共享后局域网用户可编辑保存（文本内容），删除始终禁止 ----
+  const mShare = p.match(/^\/api\/file\/([\w-]+)\/share$/);
+  if (mShare && method === 'POST') {
+    if (!local && !hdrKey) return json(res, { error: '共享设置仅主机可操作' }, 403);
+    const f = state.files.find(x => x.id === mShare[1]);
+    if (!f) return json(res, { error: 'not found' }, 404);
+    const b = await readBody(req);
+    f.shared = !!b.shared;
+    saveState();
+    return json(res, { ok: true, shared: f.shared });
+  }
+  const mFShare = p.match(/^\/api\/folders\/([\w-]+)\/share$/);
+  if (mFShare && method === 'POST') {
+    if (!local && !hdrKey) return json(res, { error: '共享设置仅主机可操作' }, 403);
+    const fd = state.folders.find(x => x.id === mFShare[1]);
+    if (!fd) return json(res, { error: 'not found' }, 404);
+    const b = await readBody(req);
+    fd.shared = !!b.shared;
+    saveState();
+    return json(res, { ok: true, shared: fd.shared });
+  }
+
   // ---- EPUB 电子书预览 ----
   const mEpub = p.match(/^\/api\/epub\/([\w-]+)$/);
   if (mEpub && method === 'GET') {
@@ -4325,14 +4774,50 @@ async function handleApi(req, res, url, sid) {
     catch (e) { return json(res, { error: e.message }, 500); }
   }
 
-  // ---- PPTX 预览 ----
+  // ---- PPTX / PPT 预览（幻灯片图片真渲染 + 文本兜底） ----
   const mPptx = p.match(/^\/api\/pptx\/([\w-]+)$/);
   if (mPptx && method === 'GET') {
     const f = state.files.find(x => x.id === mPptx[1]);
     if (!f) return json(res, { error: 'not found' }, 404);
     if (!state.settings.plugins.pptxview) return json(res, { error: 'PPTX 预览插件已停用' }, 400);
-    try { return json(res, { ok: true, slides: await extractPptx(path.join(FILES_DIR, f.path)) }); }
-    catch (e) { return json(res, { error: e.message }, 500); }
+    try {
+      // 文本抽取（旧 .ppt 二进制抽不了 → 空数组）；幻灯片图片经 PowerPoint COM 导出（失败则只剩文本）
+      const texts = await extractPptx(path.join(FILES_DIR, f.path)).catch(() => []);
+      const names = await ensurePptSlides(f).catch(() => []);
+      const slides = names.length
+        ? names.map((n, i) => ({ index: i + 1, img: `/api/pptx/${f.id}/slide/${i + 1}`, texts: (texts[i] && texts[i].texts) || [] }))
+        : texts.map(t => ({ index: t.index, texts: t.texts }));
+      return json(res, { ok: true, slides });
+    } catch (e) { return json(res, { error: e.message }, 500); }
+  }
+  const mPptSlide = p.match(/^\/api\/pptx\/([\w-]+)\/slide\/(\d+)$/);
+  if (mPptSlide && method === 'GET') {
+    const f = state.files.find(x => x.id === mPptSlide[1]);
+    if (!f) { res.writeHead(404); return res.end(); }
+    const fp = path.join(PREVIEWS_DIR, f.id + '.pptslides', 'slide_' + String(+mPptSlide[2]).padStart(3, '0') + '.png');
+    if (!fs.existsSync(fp)) await ensurePptSlides(f).catch(() => {});
+    if (fs.existsSync(fp)) return serveFile(res, fp, 'image/png', req);
+    res.writeHead(404); return res.end();
+  }
+
+  // ---- Office 文档页预览（ApexDesk 转 PDF 后逐页出图：docx/odt/ods/odp/rtf/wps…） ----
+  const mDoc = p.match(/^\/api\/docview\/([\w-]+)$/);
+  if (mDoc && method === 'GET') {
+    const f = state.files.find(x => x.id === mDoc[1]);
+    if (!f) return json(res, { error: 'not found' }, 404);
+    try {
+      const pdf = await ensureDocPdf(f);
+      const pages = await pdfPageCount(pdf);
+      return json(res, { ok: true, pages, pageUrl: `/api/docview/${f.id}/page/` });
+    } catch (e) { return json(res, { error: e.message }, 500); }
+  }
+  const mDocPg = p.match(/^\/api\/docview\/([\w-]+)\/page\/(\d+)$/);
+  if (mDocPg && method === 'GET') {
+    const f = state.files.find(x => x.id === mDocPg[1]);
+    if (!f) { res.writeHead(404); return res.end(); }
+    const out = await ensureDocPagePng(f, +mDocPg[2]).catch(() => null);
+    if (out) return serveFile(res, out, 'image/png', req);
+    res.writeHead(404); return res.end();
   }
 
   // ---- XLSX 预览 ----
@@ -4716,7 +5201,8 @@ async function handleApi(req, res, url, sid) {
   if (p === '/api/mcp/info' && method === 'GET') {
     // 局域网只读用户不给 API Key（同 /api/settings）
     const apiKey = (local || hdrKey) ? config.apiKey : '';
-    return json(res, { ok: true, enabled: !!config.mcpEnabled, url: `http://127.0.0.1:${PORT}/mcp`, apiKey });
+    // URL 用请求主机名拼接：局域网客户端拿到的就是同网段可直接调用的 MCP 地址
+    return json(res, { ok: true, enabled: !!config.mcpEnabled, url: `http://${req.headers.host || '127.0.0.1:' + PORT}/mcp`, lanUrl: `http://${(lanIPs()[0] || '127.0.0.1')}:${PORT}/mcp`, apiKey });
   }
   if (p === '/api/mcp/skill' && method === 'GET') {
     res.writeHead(200, { 'Content-Type': 'text/markdown; charset=utf-8', 'Content-Disposition': 'attachment; filename="SKILL.md"' });

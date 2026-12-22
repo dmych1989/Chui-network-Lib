@@ -7,7 +7,7 @@
 <!-- 直链分享（/库/文件夹/文件）时页面在深层路径下打开：base + 绝对资源路径保证 CSS/JS/图片始终从根加载 -->
 <base href="/">
 <title>Chui</title>
-<link rel="stylesheet" href="/style.css?v=20261220e">
+<link rel="stylesheet" href="/style.css?v=20261222b">
 </head>
 <body>
 <div id="app">
@@ -241,6 +241,10 @@
   <div id="viewerMask" class="hidden">
     <div id="viewerWin">
     <div id="viewerTop">
+      <button class="tb-icon pv-back" id="pvBack" title="返回（退出全屏）">
+        <svg viewBox="0 0 24 24" width="15" height="15"><path d="M14 18L8 12L14 6" stroke="currentColor" stroke-width="1.6" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        <span class="pv-back-txt">返回</span>
+      </button>
       <button class="tb-icon disabled" id="pvNavBack" title="后退">
         <svg viewBox="0 0 24 24" width="15" height="15"><path d="M14 18L8 12L14 6" stroke="currentColor" stroke-width="1.6" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>
       </button>
@@ -252,6 +256,10 @@
       <!-- 视频帧操作按钮（将当前帧设置为缩略图/复制当前帧/保存当前帧）：常驻顶栏，不遮挡画面与底部进度条 -->
       <div class="tb-framebtns" id="pvFrameTools"></div>
       <div class="tb-right">
+        <!-- 文件信息查看按钮：仅手机端显示，且只在点开文件后的查看器里出现 -->
+        <button class="tb-icon" id="pvInfo" title="文件信息">
+          <svg viewBox="0 0 24 24" width="17" height="17"><circle cx="12" cy="12" r="8.2" stroke="currentColor" stroke-width="1.5" fill="none"/><circle cx="12" cy="8.2" r="1.1" fill="currentColor"/><path d="M12 11.2v5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+        </button>
         <button class="tb-icon" id="pvFit" title="适应窗口">
           <svg viewBox="0 0 24 24" width="17" height="17"><rect x="4" y="6" width="16" height="12" rx="1.6" stroke="currentColor" stroke-width="1.5" fill="none"/><rect x="8" y="9" width="8" height="6" rx="1" stroke="currentColor" stroke-width="1.3" fill="none"/></svg>
         </button>
@@ -267,17 +275,11 @@
         <button class="tb-icon" id="pvCopy" title="复制图片">
           <svg viewBox="0 0 24 24" width="17" height="17"><rect x="4.5" y="4.5" width="11" height="12" rx="2" stroke="currentColor" stroke-width="1.4" fill="none" stroke-dasharray="2.6 2"/><rect x="8.5" y="8.5" width="11" height="11" rx="2" stroke="currentColor" stroke-width="1.5" fill="none"/></svg>
         </button>
-        <button class="tb-icon" id="pvSlideshowBtn" title="幻灯片">
-          <svg viewBox="0 0 24 24" width="17" height="17"><rect x="4" y="5" width="12" height="14" rx="1.6" stroke="currentColor" stroke-width="1.5" fill="none"/><path d="M18 8l3 2.5-3 2.5z" stroke="currentColor" stroke-width="1.3" fill="none" stroke-linejoin="round"/></svg>
-        </button>
         <button class="tb-icon" id="pvPrev" title="上一个">
           <svg viewBox="0 0 24 24" width="16" height="16"><line x1="4" y1="12" x2="18" y2="12" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/><polyline points="9,7 4,12 9,17" stroke="currentColor" stroke-width="1.5" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>
         </button>
         <button class="tb-icon" id="pvNext" title="下一个">
           <svg viewBox="0 0 24 24" width="16" height="16"><line x1="6" y1="12" x2="20" y2="12" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/><polyline points="15,7 20,12 15,17" stroke="currentColor" stroke-width="1.5" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>
-        </button>
-        <button class="tb-icon" id="pvInfo" title="信息">
-          <svg viewBox="0 0 24 24" width="17" height="17"><rect x="3.5" y="5.5" width="17" height="13" rx="2" stroke="currentColor" stroke-width="1.5" fill="none"/><line x1="8.5" y1="5.5" x2="8.5" y2="18.5" stroke="currentColor" stroke-width="1.5"/></svg>
         </button>
         <button class="tb-icon" id="pvClose" title="关闭 (Esc)">
           <svg viewBox="0 0 24 24" width="17" height="17"><path d="M6 6l12 12M18 6L6 18" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
@@ -286,11 +288,6 @@
     </div>
     <div class="viewer-body">
       <div class="viewer-stage" id="pvStage"></div>
-      <!-- 查看器右侧文件信息面板（原版 px_viewer：工具条/画布/右侧信息面板/底部面包屑） -->
-      <aside id="pvInsp">
-        <div class="pv-insp-title">文件信息</div>
-        <div class="pv-insp-body" id="pvInspBody"></div>
-      </aside>
     </div>
     <div id="pvCrumbBar"><div id="pvCrumb"></div></div>
     </div>
@@ -339,6 +336,67 @@
     </div>
     <div class="so-hist-head"><span>最近搜索</span><button id="soClearHist">清除历史</button></div>
     <div class="so-hist" id="soList"></div>
+  </div>
+
+  <!-- ============ 手机版设置页（参考原版安卓：主题偏好 / 语义搜索 / 储存 / 网络 / 资源库 / 关于） ============ -->
+  <div id="mSettings" class="hidden">
+    <div class="mset-top">
+      <button class="mset-back" id="msetClose" title="返回">
+        <svg viewBox="0 0 24 24" width="18" height="18"><path d="M14 18L8 12L14 6" stroke="currentColor" stroke-width="1.8" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      </button>
+      <span class="mset-title">设置</span>
+    </div>
+    <div class="mset-scroll">
+      <div class="mset-sec">外观</div>
+      <div class="mset-row col">
+        <div class="mset-k">主题偏好</div>
+        <div class="m-opts" id="msetTheme">
+          <button class="m-opt" data-theme="light">浅色</button>
+          <button class="m-opt" data-theme="dark">深色</button>
+          <button class="m-opt" data-theme="system">跟随系统</button>
+          <button class="m-opt" data-theme="custom">自定义</button>
+        </div>
+        <!-- 自定义主题：强调色色板（主题选「自定义」时显示） -->
+        <div class="m-custom" id="msetCustom">
+          <div class="m-custom-label">强调色</div>
+          <div class="m-dots" id="msetDots">
+            <span class="m-dot" data-accent="#6e5df6" style="background:#6e5df6"></span>
+            <span class="m-dot" data-accent="#3b82f6" style="background:#3b82f6"></span>
+            <span class="m-dot" data-accent="#22d3ee" style="background:#22d3ee"></span>
+            <span class="m-dot" data-accent="#22c55e" style="background:#22c55e"></span>
+            <span class="m-dot" data-accent="#eab308" style="background:#eab308"></span>
+            <span class="m-dot" data-accent="#f97316" style="background:#f97316"></span>
+            <span class="m-dot" data-accent="#f43f5e" style="background:#f43f5e"></span>
+            <span class="m-dot" data-accent="#ec4899" style="background:#ec4899"></span>
+          </div>
+        </div>
+      </div>
+      <div class="mset-sec">通用</div>
+      <div class="mset-row" id="msetSemantic">
+        <div class="mset-k">语义搜索<div class="mset-sub">开启后按语义宽松匹配：任一分词命中即命中；关闭则需全部分词命中</div></div>
+        <div class="m-switch"><div class="track"><div class="circle"></div></div></div>
+      </div>
+      <div class="mset-sec">储存</div>
+      <div class="mset-row" id="msetRefreshFolders">
+        <div class="mset-k">刷新文件夹信息<div class="mset-sub">重新扫描磁盘文件结构并刷新信息，保留已有标注</div></div>
+        <span class="mset-chev">›</span>
+      </div>
+      <div class="mset-sec">网络</div>
+      <div class="mset-row" id="msetPlayOrig">
+        <div class="mset-k">播放原始内容<div class="mset-sub">视频、音频优先播放原始文件，不转码</div></div>
+        <div class="m-switch"><div class="track"><div class="circle"></div></div></div>
+      </div>
+      <div class="mset-sec">资源库</div>
+      <div class="mset-row" id="msetLib">
+        <div class="mset-k">切换资源库<div class="mset-sub" id="msetLibName"></div></div>
+        <span class="mset-chev">›</span>
+      </div>
+      <div class="mset-sec">关于</div>
+      <div class="mset-row" id="msetAbout">
+        <div class="mset-k">关于 Chui<div class="mset-sub">版本与服务信息</div></div>
+        <span class="mset-chev">›</span>
+      </div>
+    </div>
   </div>
 
   <!-- ============ 手机版筛选底部 sheet（drag handle + 圆角 16，承载复杂筛选规则区） ============ -->
@@ -395,7 +453,7 @@
 <input type="file" id="filePicker" multiple class="hidden">
 <input type="file" id="dirPicker" webkitdirectory class="hidden">
 
-<script src="/app.js?v=20261220e"></script>
+<script src="/app.js?v=20261222b"></script>
 <script>
 /* 页面保护（静默生效，界面不显示任何声明） */
 (function(){

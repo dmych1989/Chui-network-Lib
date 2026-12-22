@@ -137,20 +137,21 @@ class TantivyIndex {
   }
 
   // BM25 查询：field = all|name|tag|note；OR 语义并集，单字/短词做前缀扩展（输入未完成时也能命中）
-  query(q, field, limit) {
+  // strict=true 严格模式：全部分词都命中才算命中（交集）；默认语义宽松（任一分词命中）
+  query(q, field, limit, strict) {
     const terms = tokenize(q);
     if (!terms.length) return [];
     const fields = (!field || field === 'all' || field === 'name') ? FIELDS
       : field === 'filename' ? ['name'] : field === 'tag' ? ['tags'] : FIELDS;
     const N = Math.max(1, this.docs.size);
-    const scores = new Map();
+    const perTerm = terms.map(() => new Map());   // 每个词元的 id → score
     for (const f of fields) {
       const post = this.postings.get(f);
       if (!post) continue;
       const lens = this.docLen.get(f) || new Map();
       const avgdl = (this.totalLen[f] || 0) / N;
       const boost = BOOST[f] || 1;
-      const collect = (t, exact) => {
+      const collect = (m, t, exact) => {
         let hitTerms = [];
         if (exact && post.has(t)) hitTerms = [t];
         else { for (const key of post.keys()) if (key.startsWith(t)) hitTerms.push(key); }
@@ -163,11 +164,26 @@ class TantivyIndex {
             const tf = 1; // 集合式倒排不存频次：命中即计一次；多次词元命中自然累加
             const dl = lens.get(id) || 1;
             const norm = (tf * (K1 + 1)) / (tf + K1 * (1 - B + B * dl / (avgdl || 1)));
-            scores.set(id, (scores.get(id) || 0) + idf * norm * boost);
+            m.set(id, (m.get(id) || 0) + idf * norm * boost);
           }
         }
       };
-      terms.forEach((t, i) => collect(t, i < terms.length - 1));
+      terms.forEach((t, i) => collect(perTerm[i], t, i < terms.length - 1));
+    }
+    const scores = new Map();
+    if (strict) {
+      // 以首个词元命中的文档为基逐词元核对（都命中才收），分数为各词元之和
+      for (const [id, s0] of (perTerm[0] || new Map())) {
+        let sum = s0, okAll = true;
+        for (let i = 1; i < perTerm.length; i++) {
+          const s = perTerm[i].get(id);
+          if (!s) { okAll = false; break; }
+          sum += s;
+        }
+        if (okAll) scores.set(id, sum);
+      }
+    } else {
+      for (const m of perTerm) for (const [id, s] of m) scores.set(id, (scores.get(id) || 0) + s);
     }
     return [...scores.entries()]
       .map(([id, score]) => ({ id, score }))

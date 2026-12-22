@@ -695,22 +695,14 @@ body.light #grid.list-view .cell:hover:not(.selected) { background: #e5e5e5bf; }
   border-radius: 4px;
   display: block;
 }
-/* 非媒体：大幅「白纸折角」占位插画（原版 cell-placeholder 形态，撑满缩略框） */
-.cell-file-icon {
-  height: calc(100% - 24px);
-  width: auto;
-  max-width: calc(100% - 24px);
-  max-height: 100%;
-}
-#grid.list-view .cell-file-icon { height: 32px; max-width: 100%; }
-/* 格式小图标叠在纸张占位中央（原版 xlsx 等 = 纸 + 应用图标） */
-.thumb-box img.file-icon {
+/* 非媒体：大图标（Windows 外壳文件类型图标，撑满缩略框） */
+.thumb-box img.file-icon-big {
   position: absolute; left: 50%; top: 50%;
   transform: translate(-50%, -50%);
-  height: 46%; width: auto; max-width: 56%;
+  height: 64%; width: auto; max-width: 72%;
   object-fit: contain;
 }
-#grid.list-view .thumb-box img.file-icon { height: 62%; max-width: 70%; }
+#grid.list-view .thumb-box img.file-icon-big { height: 72%; max-width: 70%; }
 
 /* 类型角标（原版 cell-file-type：左上角、毛玻璃小方块） */
 .cell-file-type {
@@ -909,7 +901,6 @@ body.light #grid.list-view .cell.selected { background: #6e5df6; }
 }
 #grid.list-view .cell-meta { justify-content: flex-start; }
 #grid.list-view .thumb-box { height: 40px; width: 52px; flex: 0 0 52px; }
-#grid.list-view .cell-file-icon { height: 36px; }
 /* 列表文件名：14px / 行高 24px 单行省略 */
 #grid.list-view .cell-name {
   font-size: 14px; line-height: 24px;
@@ -1027,6 +1018,8 @@ body.light .insp-tag-list:hover { border-color: #a3a3a3; }
 .tag-mgr-list { min-height: 26px; }
 .tag-mgr-list .tag-chip { cursor: pointer; user-select: none; }
 .tag-mgr-list .tag-chip.active { outline: 2px solid var(--primary); background: var(--bg-hover); color: var(--text); }
+/* 标签页芯片后的使用数量（仅标签页展示，文件信息内不显示） */
+.tm-tag-count { margin-left: .5rem; color: var(--text3); font-weight: 300; font-size: 12px; }
 
 /* ============ 右侧信息栏 ============ */
 #inspector {
@@ -1059,17 +1052,10 @@ body.light #inspector > header > .title { color: #262626; }
   border-radius: 4px;
   object-fit: contain;
 }
-/* D4：检查器非媒体占位——大号白纸折角插画（与网格视图非图占位同款），约 185px 撑满预览框 */
+/* 检查器非媒体占位：大图标（Windows 外壳文件类型图标） */
 .insp-page-wrap { position: relative; display: flex; justify-content: center; padding: 10px 0 6px; }
-.insp-page-wrap .cell-file-icon {
-  width: 185px; height: 190px;
-  max-width: 100%; max-height: 190px;
-}
-/* 非文本类：格式小图标叠在纸张中央（同网格 .thumb-box img.file-icon） */
-.insp-page-icon {
-  position: absolute; left: 50%; top: 50%;
-  transform: translate(-50%, -50%);
-  height: 46%; width: auto; max-width: 56%;
+.insp-icon-big {
+  height: 170px; width: auto; max-width: 80%;
   object-fit: contain;
 }
 .insp-badge {
@@ -1274,10 +1260,18 @@ body:not(.light) .task-row { border-top-color: #525252; }
   border-radius: 0; overflow: hidden;
   box-shadow: none;
 }
-/* 全屏钮：画布最大化（隐藏查看器自身工具条/信息面板/面包屑），范围仍=内容区矩形，不外溢整窗 */
-#viewerMask.pv-full #viewerTop,
-#viewerMask.pv-full #pvInsp,
+/* 「全屏」= 网页内全屏：查看器铺满整个浏览器视口（覆盖侧栏/顶栏/检查器），工具条保留并提供「返回」 */
+#viewerMask.pv-full {
+  top: 0 !important; left: 0 !important; width: 100vw !important; height: 100vh !important;
+  z-index: 1000;
+}
 #viewerMask.pv-full #pvCrumbBar { display: none; }
+#pvBack { display: none; align-items: center; gap: 2px; }
+#viewerMask.pv-full #pvBack { display: flex; }
+/* 「文件信息」按钮：默认隐藏，仅手机端显示（只在点开文件后的查看器里出现） */
+#pvInfo { display: none; }
+.pv-back-txt { font-size: 12px; color: var(--text3); }
+#viewerMask.pv-full #pvBack:hover .pv-back-txt { color: var(--text); }
 #viewerTop {
   flex: 0 0 auto;
   height: 50px;
@@ -2220,6 +2214,57 @@ body.light .switch-slider { background: #00000033; }
 .so-hist-item:active { background: var(--bg-hover); }
 .so-empty { padding: 28px; text-align: center; color: var(--text3); font-size: 13px; }
 
+/* ============ 手机版设置页（参考原版安卓：分组行 + 开关/选项） ============ */
+#mSettings {
+  position: fixed; inset: 0; z-index: 950;   /* 低于 modal(960)：关于/切换资源库弹窗盖在设置页上 */
+  display: flex; flex-direction: column;
+  background: var(--bg);
+}
+.mset-top {
+  flex: 0 0 auto; display: flex; align-items: center; gap: 6px;
+  padding: 10px 12px calc(10px + env(safe-area-inset-top, 0px));
+  border-bottom: 1px solid var(--border);
+}
+.mset-back {
+  width: 40px; height: 40px; display: flex; align-items: center; justify-content: center;
+  color: var(--text); border: 0; background: none; cursor: pointer;
+}
+.mset-title { font-size: 17px; font-weight: 600; color: var(--text); }
+.mset-scroll {
+  flex: 1 1 auto; overflow-y: auto;
+  padding-bottom: calc(28px + env(safe-area-inset-bottom, 0px));
+}
+.mset-sec { padding: 18px 20px 6px; font-size: 12px; color: var(--text3); }
+.mset-row {
+  display: flex; align-items: center; gap: 12px;
+  min-height: 52px; padding: 11px 20px;
+  cursor: pointer;
+}
+.mset-row:active { background: var(--bg3); }
+.mset-row.col { flex-direction: column; align-items: stretch; }
+.mset-k { flex: 1 1 auto; font-size: 15px; color: var(--text); }
+.mset-sub { margin-top: 3px; font-size: 12px; color: var(--text3); line-height: 1.55; }
+.mset-chev { flex: 0 0 auto; color: var(--text3); font-size: 20px; line-height: 1; }
+/* 设置项开关（滑块式，与文件信息内共享开关同语言） */
+.m-switch { flex: 0 0 auto; }
+.m-switch .track {
+  width: 46px; height: 28px; border-radius: 14px;
+  background: var(--bg3); border: 1px solid var(--border);
+  position: relative; transition: background .15s, border-color .15s;
+}
+.m-switch .circle {
+  position: absolute; top: 3px; left: 3px; width: 20px; height: 20px; border-radius: 50%;
+  background: var(--text3); transition: transform .15s, background .15s;
+}
+.m-switch.on .track { background: var(--primary, #3f81ff); border-color: var(--primary, #3f81ff); }
+.m-switch.on .circle { transform: translateX(18px); background: #fff; }
+/* 关于弹窗内容 */
+.mset-about { text-align: center; padding: 8px 0 4px; }
+.mset-about-name { font-size: 22px; font-weight: 700; color: var(--text); }
+.mset-about-sub { margin: 4px 0 14px; font-size: 12px; color: var(--text3); }
+.mset-about-line { margin: 6px 0; font-size: 13px; color: var(--text2); }
+.mset-about-line code { font-family: Consolas, monospace; }
+
 /* 底部筛选 sheet（drag handle + 下滑关闭） */
 #sheetMask { position: fixed; inset: 0; z-index: 955; background: rgba(0, 0, 0, .45); }
 .m-sheet {
@@ -2241,6 +2286,16 @@ body.light .switch-slider { background: #00000033; }
   border: 1px solid var(--border); cursor: pointer;
 }
 .m-opt.on { background: var(--highlight); border-color: var(--highlight); color: #13121B; }
+/* 自定义主题：强调色色板（主题选「自定义」时显示） */
+.m-custom { margin-top: 12px; }
+.m-custom.hidden { display: none; }
+.m-custom-label { font-size: 13px; color: var(--text3); margin-bottom: 10px; }
+.m-dots { display: flex; flex-wrap: wrap; gap: 14px; }
+.m-dot {
+  width: 30px; height: 30px; border-radius: 50%; cursor: pointer;
+  border: 2px solid transparent; box-shadow: 0 0 0 1px rgba(255,255,255,.12);
+}
+.m-dot.on { border-color: #fff; box-shadow: 0 0 0 2px var(--primary); }
 .sheet-actions {
   flex: 0 0 auto; display: flex; gap: 10px;
   padding: 10px 20px calc(14px + env(safe-area-inset-bottom, 0px));
@@ -2333,6 +2388,14 @@ body.light .switch-slider { background: #00000033; }
   #kwBox { display: none !important; }
   .zoomr { display: none; }
   #tbPlugins { display: none; }
+  /* 手机顶栏精简：不显示「菜单」「前进/后退」，右侧「信息面板展开」钮也不显示（文件信息改在点开文件后的查看器里查看） */
+  #tbMenu, #navBack, #navFwd, #tbInspector { display: none; }
+  /* 筛选/布局/搜索三大按钮加大（图标 + 触控热区） */
+  .tbar-tools { gap: 6px; }
+  .tbar-tools .tb-icon { width: 42px; height: 40px; padding: 0; }
+  .tbar-tools .tb-icon svg { width: 22px; height: 22px; }
+  /* 布局按钮基础样式是固定 28×28（id 选择器），手机档同样加大 */
+  #tbView { width: 42px; height: 40px; }
 
   /* 侧栏 → 左侧抽屉（默认收起，由菜单按钮开合） */
   #sidebar {
@@ -2353,13 +2416,16 @@ body.light .switch-slider { background: #00000033; }
   body.m-sel-mode #inspector { display: none; }
   #contentScroll { padding: 0 12px 12px; }
   #grid {
-    /* --mcols/--mcell：列数调节（筛选 sheet「网格列数」设置，auto=自适应） */
-    grid-template-columns: repeat(var(--mcols, auto-fill), minmax(var(--mcell, 104px), 1fr));
+    /* --mcols/--mcell：列数调节（筛选 sheet「网格列数」设置，auto=自适应）；默认 5 列 */
+    grid-template-columns: repeat(var(--mcols, 5), minmax(var(--mcell, 0px), 1fr));
     gap: 12px 8px;
     touch-action: manipulation;
   }
   #grid.waterfall-view { column-count: 2; }
   #filterbar { height: 40px; padding: 0 8px; }
+  /* 顶部筛选下拉芯片行：仅搜索页显示，浏览文件夹/标签等页面隐藏（原版：筛选下拉只出现在搜索页） */
+  #filterbarWrap { display: none; }
+  body.m-search-on #filterbarWrap { display: block; }
   .f-chip { flex: 0 0 auto; }
 
   /* 检查器 → 底部弹层（通用圆角 16，参考安卓 BottomSheet） */
@@ -2375,6 +2441,11 @@ body.light .switch-slider { background: #00000033; }
     display: block; position: fixed; inset: 0; z-index: 868;
     background: rgba(0, 0, 0, .4);
   }
+  /* 「文件信息」按钮：仅手机端、只在点开文件（查看器）后显示；点击弹出文件信息弹层 */
+  #pvInfo { display: inline-flex; }
+  /* 从查看器显式打开的文件信息弹层，盖在查看器（z-index 900/1000）之上 */
+  #inspector.insp-over { z-index: 1010; }
+  #inspMask.insp-over { z-index: 1008; }
   #inspector header { position: relative; }
   .insp-drag {
     display: flex; align-items: center; justify-content: center;
@@ -2437,21 +2508,53 @@ body.light .switch-slider { background: #00000033; }
   }
   #mobileNav button.active { color: var(--primary); }
   #mobileNav button svg { display: block; }
-}
 
-@media (max-width: 400px) {
-  #tbInspector { display: none; }
+  /* ===== 手机版字号整体加大（参考原版安卓：手机上文字更大更易读） ===== */
+  #app { font-size: 15px; }
+  /* 网格缩略图：文件名 + 大小 */
+  .cell-name { font-size: 15px; line-height: 19px; }
+  .cell-name.editing .editable-input { font-size: 15px; }
+  .cell-meta { font-size: 13px; line-height: 16px; }
+  #grid.list-view .cell-name { font-size: 16px; line-height: 24px; }
+  /* 侧栏 / 抽屉：导航项、计数、节标题 */
+  .tree-name { font-size: 17px; }
+  .tree-node .count, .tree-row .count, .collapsable > .header .count { font-size: 15px; }
+  .collapsable > .header .title { font-size: 16px; }
+  /* 右键 / ⋮ 菜单项 */
+  .ctx-item { font-size: 16px; padding: 12px 16px; }
+  .ctx-item .accel, .ctx-item .arrow { font-size: 14px; }
+  /* 手机设置页 */
+  .mset-title { font-size: 19px; }
+  .mset-sec { font-size: 13px; }
+  .mset-k { font-size: 17px; }
+  .mset-sub { font-size: 13px; }
+  .m-opt { font-size: 15px; padding: 9px 16px; }
+  /* 标签 chips（网格 meta / 文件信息 / 标签页） */
+  .tags { font-size: 14px; }
+  .tag { font-size: 13px; padding: 3px 7px; }
+  .tag-chip { font-size: 15px; }
+  .tag-mgr-ghead .tmg-name { font-size: 18px; }
+  .tag-mgr-ghead .tmg-count { font-size: 14px; }
+  /* 搜索筛选下拉芯片 */
+  .f-chip { font-size: 15px; }
+  .f-chip .chip-val { font-size: 13px; }
+  /* 底部导航 */
+  #mobileNav button { font-size: 12px; }
+  /* 预览文本（md / txt / 代码）正文 */
+  .viewer-stage pre { font-size: 17px; line-height: 1.85; }
+  .md-render { font-size: 17px; line-height: 1.85; }
+  .docx-view pre { font-size: 15px; }
 }
 
 @media (max-width: 480px) {
-  /* 超窄档：网格默认 2 列、图标收窄 */
+  /* 超窄档：网格默认 5 列（同手机档）、图标收窄 */
   #grid {
-    grid-template-columns: repeat(var(--mcols, 2), minmax(var(--mcell, 0px), 1fr));
+    grid-template-columns: repeat(var(--mcols, 5), minmax(var(--mcell, 0px), 1fr));
     gap: 10px 8px;
   }
   .tbar-tools { gap: 2px; margin-left: 12px; }
   .tb-icon { padding: 0 2px; }
-  .tb-icon svg { width: 16px; height: 16px; }
+  .tb-icon svg { width: 22px; height: 22px; }
   #mobileNav button svg { width: 20px; height: 20px; }
   #filterbar { padding: 0 6px; }
   .so-top { padding: 10px; }
@@ -2632,8 +2735,20 @@ body.light .tab-close { background: #a3a3a3; }
 .cell.folder-cell .cell-name { font-weight:600; }
 .cell.folder-cell .thumb-box { cursor:pointer; }
 
-/* ---- 非图片/视频文件：本地默认文件类型图标 ---- */
-.thumb.file-icon { object-fit:contain; padding:16px; background:transparent !important; }
+/* ---- PPT 幻灯片真渲染图片 ---- */
+.pptx-img { width:100%; height:auto; display:block; border-radius:6px; }
+/* ---- Office 文档页预览（ApexDesk→PDF 逐页出图） ---- */
+.docpages-view { width:100%; height:100%; overflow:auto; padding:18px; display:flex; flex-direction:column; gap:16px; }
+.docpage { background:#fff; border:1px solid var(--border); border-radius:8px; padding:10px 12px; }
+.docpage-no { font-size:11px; color:var(--text3); margin-bottom:6px; }
+.docpage img { width:100%; height:auto; display:block; border-radius:4px; }
+/* ---- CAD 出图加载提示（避免转换/渲染慢时黑屏） ---- */
+.pv-loading {
+  position:absolute; left:50%; top:50%; transform:translate(-50%,-50%);
+  padding:14px 22px; border-radius:10px;
+  background:#212830e6; color:var(--text2); font-size:13px;
+  z-index:5; pointer-events:none;
+}
 
 /* ---- 查看器图片平移（原版：左键拖动移动图片，缩放锚点在鼠标） ---- */
 #pvStage.pan-img img#pvMedia { position:absolute; left:50%; top:50%; cursor:grab; }
@@ -2679,3 +2794,319 @@ body.light #rubberBand {
 
 /* ---- 侧栏/信息栏拖拽手柄：窄屏/移动端固定宽度，不显示手柄 ---- */
 @media (max-width: 1023px) { .side-resizer { display: none; } }
+
+/* ================= 文件信息「标签」：芯片与顶部标签筛选下拉共用 tags-cluster 同一套样式（两处视觉一致） ================= */
+.insp-tag-groups .itg-add { margin-top: 4px; }
+/* 标签页拖动到组（更换标签所属组） */
+.tag-mgr-list .tag-chip.dragging { opacity: .45; }
+.tag-mgr-group.drag-over { outline: 2px dashed var(--primary); outline-offset: 2px; border-radius: 8px; background: rgba(110, 93, 246, .08); }
+/* 列表视图标签列：与顶部标签筛选下拉芯片同款（全应用标签芯片视觉统一） */
+.col-tags .tag {
+  display: inline-block;
+  padding: 4px 6px; margin: 0 8px 4px 0; border-radius: 4px;
+  cursor: pointer; user-select: none;
+  color: #e5e5e5; font-size: 13px; line-height: 1.25rem;
+}
+body.light .col-tags .tag { color: #262626; }
+.col-tags .tag:hover { background: rgba(115, 115, 115, .5); color: #fff; }
+body.light .col-tags .tag:hover { background: rgba(229, 229, 229, .75); color: #000; }
+
+
+/* ================= 标签筛选下拉（原版 ui.filters.tags/popup-renderer + tags.cluster + tags.picker） ================= */
+.f-popup.tags-popup {
+  width: 320px; padding: 0; display: flex; flex-direction: column;
+  max-height: 480px; overflow: hidden;
+}
+.f-popup.tags-popup .tp-search { padding: 12px 16px 8px; position: relative; }
+.f-popup.tags-popup .tp-search input {
+  width: 100%; height: 30px; padding: 0 26px 0 10px;
+  border: 1px solid rgba(64, 64, 64); border-radius: 6px;
+  background: rgba(38, 38, 38, .6); color: var(--text); outline: none; font-size: 13px;
+}
+body.light .f-popup.tags-popup .tp-search input { border-color: rgba(229, 229, 229); background: rgba(255, 255, 255, .8); }
+.f-popup.tags-popup .tp-clear { position: absolute; right: 24px; top: 21px; color: var(--text3); cursor: pointer; font-size: 12px; }
+.f-popup.tags-popup .tp-clear:hover { color: var(--text); }
+.f-popup.tags-popup .tp-body { display: flex; flex: 1; min-height: 120px; overflow: hidden; }
+.f-popup.tags-popup .tp-scroll { flex: 1; overflow-y: auto; max-height: 330px; }
+.f-popup.tags-popup .tp-empty { padding: 12px 16px; color: var(--text3); font-size: 12px; }
+.tags-cluster .cluster { padding: 0 12px; margin-bottom: 12px; }
+.tags-cluster .cluster-name { margin: 0 0 4px 4px; line-height: 1.6; font-size: 12px; color: var(--text3); }
+body:not(.light) .tags-cluster .cluster-name { color: #737373; }
+.tags-cluster .tags { display: flex; flex-wrap: wrap; }
+.tags-cluster .tag {
+  padding: 4px 6px; margin: 0 8px 4px 0; border-radius: 4px;
+  cursor: pointer; user-select: none;
+  color: #e5e5e5; font-size: 13px; line-height: 1.25rem;
+}
+body.light .tags-cluster .tag { color: #262626; }
+.tags-cluster .tag:hover { background: rgba(115, 115, 115, .5); color: #fff; }
+body.light .tags-cluster .tag:hover { background: rgba(229, 229, 229, .75); color: #000; }
+.tags-cluster .tag.selected { background: rgba(64, 64, 64, .85); color: #a3a3a3; box-shadow: inset 1px 1px 0 0 rgba(0, 0, 0, .2); }
+body.light .tags-cluster .tag.selected { background: rgba(229, 229, 229, .75); color: #737373; box-shadow: inset 1px 1px 0 0 rgba(0, 0, 0, .05); }
+.tags-cluster .tag .tag-count { margin-left: 8px; color: var(--text3); font-weight: 300; font-size: 12px; }
+.f-popup.tags-popup .elevator {
+  width: 44px; margin: 0; padding: 8px 0; list-style: none;
+  border-left: 1px solid rgba(64, 64, 64); overflow-y: auto;
+}
+body.light .f-popup.tags-popup .elevator { border-color: rgba(229, 229, 229); }
+.f-popup.tags-popup .elevator .cluster { padding: 4px 6px; margin: 0; text-align: center; cursor: pointer; color: var(--text3); font-size: 12px; }
+.f-popup.tags-popup .elevator .cluster:hover { color: var(--text); }
+.f-popup.tags-popup .bottom-bar {
+  height: 48px; display: flex; align-items: center; gap: 8px;
+  padding: 0 16px; border-top: 1px solid rgba(64, 64, 64);
+}
+body.light .f-popup.tags-popup .bottom-bar { border-color: rgba(229, 229, 229); }
+.f-popup.tags-popup .bottom-bar label { color: var(--text3); font-size: 12px; white-space: nowrap; }
+.f-popup.tags-popup .bottom-bar select {
+  width: 100px; height: 26px; font-size: 12px;
+  background: var(--bg-hover); color: var(--text); border: 1px solid rgba(64, 64, 64); border-radius: 4px;
+}
+
+/* ================= 共享滑块开关（原版 ui.switch/switch 样式：开=共享，关=不共享） ================= */
+.insp-switch { display: inline-flex; align-items: center; cursor: pointer; user-select: none; }
+.insp-switch.disabled { opacity: .5; cursor: not-allowed; }
+.insp-switch .label { margin-left: .5rem; font-size: 12px; color: var(--text3); }
+.insp-switch .track {
+  position: relative; width: 1.875rem; height: 1.125rem; border-radius: 9999px;
+  background-color: rgba(255, 255, 255, .2); transition: background-color .15s ease;
+}
+body.light .insp-switch .track { background-color: rgba(0, 0, 0, .2); }
+.insp-switch .track > .circle {
+  position: absolute; width: 1rem; height: 1rem; top: 1px; left: 1px;
+  background: #fff; border-radius: 9999px;
+  box-shadow: 0 1px 4px 0 rgba(0, 0, 0, .05), 0 1px 1px 0 rgba(0, 0, 0, .08), 0 1px 1px 0 rgba(0, 0, 0, .08);
+  transition: left .15s ease;
+}
+.insp-switch .track.checked { background-color: #6e5cf6; }
+.insp-switch .track.checked > .circle { left: 13px; }
+
+
+/* ===== 手机版最小字号：所有文字不小于侧栏字号 17px（用户要求） ===== */
+@media (max-width: 768px) {
+  html, body { font-size: 17px; }
+  #app { font-size: 17px; }
+  .tb-crumb { font-size: 17px; }
+  .tree-name { font-size: 17px; }
+  .tree-node .count, .tree-row .tree-count { font-size: 17px; }
+  .collapsable > .header > .title { font-size: 17px; }
+  .collapsable > .header > .count { font-size: 17px; }
+  .insp-collapsable > .header > .title { font-size: 17px; }
+  .side-foot input { font-size: 17px; }
+  .side-foot button { font-size: 17px; }
+  #filterbar { font-size: 17px; }
+  .cp-pop .cp-hex { font-size: 17px; }
+  .cp-pop .cp-ok { font-size: 17px; }
+  .cp-pop .cp-ctl label { font-size: 17px; }
+  .cp-pop .cp-ctl select { font-size: 17px; }
+  .f-chip .chip-val { font-size: 17px; }
+  #filtersToolbar { font-size: 17px; }
+  #filtersToolbar select { font-size: 17px; }
+  #filtersToolbar .btn.sm { font-size: 17px; }
+  .f-chip .clear-x { font-size: 17px; }
+  #btnClearFilters { font-size: 17px; }
+  #kwBox input { font-size: 17px; }
+  #kwBox .clear-x { font-size: 17px; }
+  .fp-label { font-size: 17px; }
+  .fp-item { font-size: 17px; }
+  .fp-kw input { font-size: 17px; }
+  #viewCount { font-size: 17px; }
+  .cell-file-type { font-size: 17px; }
+  .animated-icon { font-size: 17px; }
+  .cell-fav { font-size: 17px; }
+  .cell-name { font-size: 17px; }
+  .cell-name.editing .editable-input { font-size: 17px; }
+  #grid.list-view .cell-name.editing .editable-input { font-size: 17px; }
+  .cell-meta { font-size: 17px; }
+  .tags { font-size: 17px; }
+  .list-header .lh .sort-arrow { font-size: 17px; }
+  #grid.list-view .cell-name { font-size: 17px; }
+  .pv-imgtools .pv-bright { font-size: 17px; }
+  .empty-tip .t1 { font-size: 17px; }
+  .empty-tip .t2 { font-size: 17px; }
+  .insp-section { font-size: 17px; }
+  .insp-tag-list { font-size: 17px; }
+  .tag-chip { font-size: 17px; }
+  .tag-mgr-bar .tm-selinfo { font-size: 17px; }
+  .tag-mgr-ghead .tmg-name { font-size: 17px; }
+  .tag-mgr-ghead .tmg-count { font-size: 17px; }
+  .tm-tag-count { font-size: 17px; }
+  #inspector > header > .title { font-size: 17px; }
+  .insp-badge { font-size: 17px; }
+  .insp-field .k, .insp-field .label { font-size: 17px; }
+  .insp-field .v, .insp-field .value { font-size: 17px; }
+  .insp-field .pf-chev { font-size: 17px; }
+  .insp-desc { font-size: 17px; }
+  .insp-inline-input { font-size: 17px; }
+  .insp-folder-link { font-size: 17px; }
+  .insp-row { font-size: 17px; }
+  .rating-row span { font-size: 17px; }
+  #statusbar { font-size: 17px; }
+  #taskBtn { font-size: 17px; }
+  .task-head { font-size: 17px; }
+  .task-row { font-size: 17px; }
+  .task-prog { font-size: 17px; }
+  .task-empty { font-size: 17px; }
+  .fp-range input[type="date"] { font-size: 17px; }
+  .pv-back-txt { font-size: 17px; }
+  .v-num { font-size: 17px; }
+  .pv-insp-title { font-size: 17px; }
+  #pvCrumbBar { font-size: 17px; }
+  .viewer-stage pre { font-size: 17px; }
+  .cmdk-item { font-size: 17px; }
+  .cmdk-item .hint { font-size: 17px; }
+  #modalBody { font-size: 17px; }
+  #modalBody input[type="text"], #modalBody select { font-size: 17px; }
+  .btn { font-size: 17px; }
+  .btn.medium { font-size: 17px; }
+  .btn.small, .btn.sm { font-size: 17px; }
+  .ctx-item { font-size: 17px; }
+  .ctx-item .accel { font-size: 17px; }
+  .ctx-check { font-size: 17px; }
+  .ctx-item .arrow { font-size: 17px; }
+  #dropMask .box { font-size: 17px; }
+  #toast { font-size: 17px; }
+  .pref-titlebar { font-size: 17px; }
+  .pref-sec { font-size: 17px; }
+  .pref-item { font-size: 17px; }
+  .pi-ai { font-size: 17px; }
+  .pref-title { font-size: 17px; }
+  .pref-body { font-size: 17px; }
+  .pref-body .form .item { font-size: 17px; }
+  .pref-body .form .extra { font-size: 17px; }
+  .pref-body .form .g-title { font-size: 17px; }
+  .pref-body .form .g-title.big { font-size: 17px; }
+  .theme span { font-size: 17px; }
+  #modalBody .pf-select { font-size: 17px; }
+  .fc-path { font-size: 17px; }
+  .num-suffix .unit { font-size: 17px; }
+  .fc-warn { font-size: 17px; }
+  .pv-sec { font-size: 17px; }
+  .pv-box .pv-lead { font-size: 17px; }
+  .dev-title h4 { font-size: 17px; }
+  .dev-label { font-size: 17px; }
+  .dev-desc { font-size: 17px; }
+  .pf-link { font-size: 17px; }
+  .dev-note { font-size: 17px; }
+  .dev-intro { font-size: 17px; }
+  .dev-error { font-size: 17px; }
+  .ai-status-text { font-size: 17px; }
+  .ai-status-badge { font-size: 17px; }
+  .ai-intro { font-size: 17px; }
+  .ai-svc-name { font-size: 17px; }
+  .ai-svc-badge { font-size: 17px; }
+  .ai-svc-desc { font-size: 17px; }
+  .ai-key-row label { font-size: 17px; }
+  .ai-key-row input { font-size: 17px; }
+  .ai-enable-btn { font-size: 17px; }
+  .pc-name { font-size: 17px; }
+  .pc-text { font-size: 17px; }
+  .km-section-title { font-size: 17px; }
+  .km-name { font-size: 17px; }
+  .km-zh { font-size: 17px; }
+  .km-scope { font-size: 17px; }
+  .km-key { font-size: 17px; }
+  .km-input-keys { font-size: 17px; }
+  .km-conflict-title { font-size: 17px; }
+  .km-conflict-body { font-size: 17px; }
+  .km-conflict-key { font-size: 17px; }
+  .plug-cat-title { font-size: 17px; }
+  .plug-name { font-size: 17px; }
+  .plug-cert { font-size: 17px; }
+  .plug-badge { font-size: 17px; }
+  .plug-ver { font-size: 17px; }
+  .plug-desc { font-size: 17px; }
+  .plug-path { font-size: 17px; }
+  .plug-warn { font-size: 17px; }
+  .plug-hint { font-size: 17px; }
+  .mcp-lead { font-size: 17px; }
+  .mcp-row input { font-size: 17px; }
+  .mcp-help p { font-size: 17px; }
+  .mcp-help code { font-size: 17px; }
+  .audio-name { font-size: 17px; }
+  .audio-times { font-size: 17px; }
+  .lib-name { font-size: 17px; }
+  .lib-meta { font-size: 17px; }
+  .lib-card .lib-op { font-size: 17px; }
+  .lib-path { font-size: 17px; }
+  .lib-mode .t { font-size: 17px; }
+  .lib-mode .d { font-size: 17px; }
+  .lib-form label { font-size: 17px; }
+  .lib-form .val { font-size: 17px; }
+  .lib-err { font-size: 17px; }
+  .so-box input { font-size: 17px; }
+  #soCancel { font-size: 17px; }
+  .so-field { font-size: 17px; }
+  .so-hist-head { font-size: 17px; }
+  .so-hist-head button { font-size: 17px; }
+  .so-hist-item { font-size: 17px; }
+  .so-empty { font-size: 17px; }
+  .mset-sec { font-size: 17px; }
+  .mset-k { font-size: 17px; }
+  .mset-sub { font-size: 17px; }
+  .mset-about-sub { font-size: 17px; }
+  .mset-about-line { font-size: 17px; }
+  .sheet-title { font-size: 17px; }
+  .ms-label { font-size: 17px; }
+  .m-opt { font-size: 17px; }
+  .m-custom-label { font-size: 17px; }
+  .m-btn { font-size: 17px; }
+  #msCount { font-size: 17px; }
+  #msExit { font-size: 17px; }
+  .ms-actions button { font-size: 17px; }
+  #snackbar { font-size: 17px; }
+  #snackBtn { font-size: 17px; }
+  .pv-imgtools .btn.sm { font-size: 17px; }
+  #mobileNav button { font-size: 17px; }
+  .tree-node .count, .tree-row .count, .collapsable > .header .count { font-size: 17px; }
+  .collapsable > .header .title { font-size: 17px; }
+  .ctx-item .accel, .ctx-item .arrow { font-size: 17px; }
+  .tag { font-size: 17px; }
+  .f-chip { font-size: 17px; }
+  .docx-view pre { font-size: 17px; }
+  .m3d-tip { font-size: 17px; }
+  .epub-title { font-size: 17px; }
+  .epub-chap { font-size: 17px; }
+  .tab { font-size: 17px; }
+  .tab-close { font-size: 17px; }
+  .tab-add { font-size: 17px; }
+  .epub-body { font-size: 17px; }
+  .pptx-no { font-size: 17px; }
+  .pptx-slide pre { font-size: 17px; }
+  .xlsx-table { font-size: 17px; }
+  .md-editor textarea { font-size: 17px; }
+  .md-render { font-size: 17px; }
+  .font-name { font-size: 17px; }
+  .pv-bright { font-size: 17px; }
+  .cn-label { font-size: 17px; }
+  .inline-tag-input { font-size: 17px; }
+  .tm-inline-input { font-size: 17px; }
+  .ts-item { font-size: 17px; }
+  .ts-item .ts-check { font-size: 17px; }
+  .dp-item { font-size: 17px; }
+  .docpage-no { font-size: 17px; }
+  .pv-loading { font-size: 17px; }
+  #pvZoomTip { font-size: 17px; }
+  .col-tags .tag { font-size: 17px; }
+  .f-popup.tags-popup .tp-search input { font-size: 17px; }
+  .f-popup.tags-popup .tp-clear { font-size: 17px; }
+  .f-popup.tags-popup .tp-empty { font-size: 17px; }
+  .tags-cluster .cluster-name { font-size: 17px; }
+  .tags-cluster .tag { font-size: 17px; }
+  .tags-cluster .tag .tag-count { font-size: 17px; }
+  .f-popup.tags-popup .elevator .cluster { font-size: 17px; }
+  .f-popup.tags-popup .bottom-bar label { font-size: 17px; }
+  .f-popup.tags-popup .bottom-bar select { font-size: 17px; }
+  .insp-switch .label { font-size: 17px; }
+  /* ===== 最小字号 17px 的行高/小框修正 ===== */
+  .cell-name { line-height: 22px; }
+  .cell-meta { line-height: 20px; }
+  #grid.list-view .cell-name { line-height: 26px; }
+  .tab-close { width: 24px; height: 24px; line-height: 24px; }
+  .lib-card .lib-op { width: 26px; height: 26px; line-height: 26px; }
+}
+
+/* ===== 标签选择器：桌面贴文件信息左侧、与文件信息同高的面板 ===== */
+.f-popup.tags-popup.aside { display: flex; flex-direction: column; max-height: none; overflow: hidden; }
+.f-popup.tags-popup.aside .tp-body { flex: 1 1 auto; min-height: 0; }
+.f-popup.tags-popup.aside .tp-scroll { flex: 1 1 auto; max-height: none; }
+.f-popup.tags-popup.aside .bottom-bar { flex: 0 0 auto; }
