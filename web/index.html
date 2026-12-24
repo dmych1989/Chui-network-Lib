@@ -7,7 +7,7 @@
 <!-- 直链分享（/库/文件夹/文件）时页面在深层路径下打开：base + 绝对资源路径保证 CSS/JS/图片始终从根加载 -->
 <base href="/">
 <title>Chui</title>
-<link rel="stylesheet" href="/style.css?v=20261222b">
+<link rel="stylesheet" href="/style.css?v=20261224c">
 </head>
 <body>
 <div id="app">
@@ -44,6 +44,9 @@
       <button class="tb-crumb" id="tbCrumb" title="标签页"><span id="tbCrumbText">全部文件</span><svg class="chev" viewBox="0 0 16 16" width="11" height="11"><path d="M11.2434 6.9996L8 10.2437L4.75663 6.9996" stroke="currentColor" stroke-width="1.3" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
       <div class="zoomr"><input type="range" id="cellZoom" min="78" max="300" value="145" title="缩略图大小"></div>
       <div class="tbar-tools">
+        <button class="tb-icon" id="tbRefresh" title="刷新（同步磁盘改动）">
+          <svg viewBox="0 0 24 24" width="17" height="17"><path d="M20 12a8 8 0 1 1-2.3-5.7M20 4.5V9h-4.5" stroke="currentColor" stroke-width="1.5" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        </button>
         <button class="tb-icon" id="tbFilter" title="筛选栏">
           <svg viewBox="0 0 24 24" width="17" height="17"><path d="M4 5h16l-6.2 7.3v5.2l-3.6 2.2v-7.4z" stroke="currentColor" stroke-width="1.5" fill="none" stroke-linejoin="round"/></svg>
         </button>
@@ -396,6 +399,11 @@
         <div class="mset-k">关于 Chui<div class="mset-sub">版本与服务信息</div></div>
         <span class="mset-chev">›</span>
       </div>
+      <div class="mset-sec">高级</div>
+      <div class="mset-row" id="msetAll">
+        <div class="mset-k">全部设置<div class="mset-sub">偏好设置：智能、AI、插件、快捷键、网络、开发者</div></div>
+        <span class="mset-chev">›</span>
+      </div>
     </div>
   </div>
 
@@ -405,6 +413,18 @@
     <div class="sheet-handle" id="sheetHandle"><span></span></div>
     <div class="sheet-title">筛选与显示</div>
     <div class="sheet-body">
+      <div class="ms-label">排序</div>
+      <div class="m-opts" id="fsSortBy">
+        <button class="m-opt" data-sortby="imported">导入时间</button>
+        <button class="m-opt" data-sortby="mtime">修改时间</button>
+        <button class="m-opt" data-sortby="name">名称</button>
+        <button class="m-opt" data-sortby="size">大小</button>
+        <button class="m-opt" data-sortby="rating">评分</button>
+      </div>
+      <div class="m-opts" id="fsSortDir">
+        <button class="m-opt" data-sortdir="desc">降序 ↓</button>
+        <button class="m-opt" data-sortdir="asc">升序 ↑</button>
+      </div>
       <div class="ms-label">筛选匹配</div>
       <div class="m-opts" id="fsMatch">
         <button class="m-opt" data-fmatch="any">任意匹配</button>
@@ -442,6 +462,7 @@
       <button data-msa="rating"><svg viewBox="0 0 24 24" width="22" height="22"><path d="M12 3.5l2.6 5.3 5.9.85-4.25 4.15 1 5.85L12 16.9l-5.25 2.75 1-5.85L3.5 9.65l5.9-.85z" stroke="currentColor" stroke-width="1.5" fill="none" stroke-linejoin="round"/></svg><span>评分</span></button>
       <button data-msa="open"><svg viewBox="0 0 24 24" width="22" height="22"><path d="M14 5h5v5M19 5l-8 8M18 14v5H5V6h5" stroke="currentColor" stroke-width="1.5" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg><span>打开方式</span></button>
       <button data-msa="trash" class="danger"><svg viewBox="0 0 24 24" width="22" height="22"><path d="M5 7h14M9.5 7V5h5v2M7 7l1 13h8l1-13" stroke="currentColor" stroke-width="1.5" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg><span>删除</span></button>
+      <button data-msa="smart"><svg viewBox="0 0 24 24" width="22" height="22"><path d="M12 3l1.6 4.4L18 9l-4.4 1.6L12 15l-1.6-4.4L6 9l4.4-1.6L12 3z" stroke="currentColor" stroke-width="1.5" fill="none" stroke-linejoin="round"/><path d="M18.5 14.5l.9 2.4 2.4.9-2.4.9-.9 2.4-.9-2.4-2.4-.9 2.4-.9.9-2.4z" fill="currentColor"/></svg><span>智能</span></button>
       <button data-msa="selectAll"><svg viewBox="0 0 24 24" width="22" height="22"><rect x="4" y="4" width="16" height="16" rx="3" stroke="currentColor" stroke-width="1.5" fill="none"/><path d="M8 12l2.8 2.8L16 9.5" stroke="currentColor" stroke-width="1.5" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg><span>全选</span></button>
     </div>
   </div>
@@ -450,10 +471,21 @@
   <div id="snackbar" class="hidden"><span id="snackText"></span><button id="snackBtn">撤销</button></div>
 </div>
 
+  <!-- ============ 手机版浮动导入按钮（导入文件 / 导入文件夹 / 拍照上传，仅窄屏显示） ============ -->
+  <div id="mFab">
+    <div id="mFabMenu" class="hidden">
+      <button data-fab="file">📄 导入文件</button>
+      <button data-fab="dir">📁 导入文件夹</button>
+      <button data-fab="camera">📷 拍照上传</button>
+    </div>
+    <button id="mFabBtn" title="导入">＋</button>
+  </div>
+
 <input type="file" id="filePicker" multiple class="hidden">
 <input type="file" id="dirPicker" webkitdirectory class="hidden">
+<input type="file" id="camPicker" accept="image/*" capture="environment" class="hidden">
 
-<script src="/app.js?v=20261222b"></script>
+<script src="/app.js?v=20261224c"></script>
 <script>
 /* 页面保护（静默生效，界面不显示任何声明） */
 (function(){

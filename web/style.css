@@ -993,9 +993,34 @@ body.light .insp-tag-list:hover { border-color: #a3a3a3; }
   display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
   margin: 4px 0 18px;
 }
-.tag-mgr-bar .tm-search {
-  width: 200px;
+/* 搜索标签框：胶囊形 + 放大镜图标 + 清除钮，聚焦主色光环 */
+.tag-mgr-bar .tm-search-box {
+  position: relative; display: inline-flex; align-items: center;
+  width: 240px; height: 32px;
+  padding: 0 30px 0 34px;
+  background: var(--bg-hover); border: 1px solid var(--border); border-radius: 999px;
+  transition: border-color .15s ease, box-shadow .15s ease, background .15s ease;
 }
+.tag-mgr-bar .tm-search-box:hover { background: var(--bg-active); }
+.tag-mgr-bar .tm-search-box:focus-within {
+  background: var(--bg-hover); border-color: var(--primary);
+  box-shadow: 0 0 0 3px rgba(110, 93, 246, .18);
+}
+.tag-mgr-bar .tm-search-ic {
+  position: absolute; left: 11px; color: var(--text3); pointer-events: none;
+}
+.tag-mgr-bar .tm-search-box:focus-within .tm-search-ic { color: var(--primary); }
+.tag-mgr-bar .tm-search {
+  width: 100%; height: 100%; border: none; background: transparent; outline: none;
+  font-size: 13px; color: var(--text);
+}
+.tag-mgr-bar .tm-search::placeholder { color: var(--text3); }
+.tag-mgr-bar .tm-search-clear {
+  position: absolute; right: 8px; width: 18px; height: 18px;
+  display: inline-flex; align-items: center; justify-content: center;
+  border-radius: 50%; color: var(--text3); cursor: pointer; font-size: 11px;
+}
+.tag-mgr-bar .tm-search-clear:hover { background: var(--bg-active); color: var(--text); }
 .tag-mgr-bar .tm-selinfo {
   font-size: 12px; color: var(--text2); margin-left: 6px;
 }
@@ -2827,7 +2852,7 @@ body.light .f-popup.tags-popup .tp-search input { border-color: rgba(229, 229, 2
 .f-popup.tags-popup .tp-clear { position: absolute; right: 24px; top: 21px; color: var(--text3); cursor: pointer; font-size: 12px; }
 .f-popup.tags-popup .tp-clear:hover { color: var(--text); }
 .f-popup.tags-popup .tp-body { display: flex; flex: 1; min-height: 120px; overflow: hidden; }
-.f-popup.tags-popup .tp-scroll { flex: 1; overflow-y: auto; max-height: 330px; }
+.f-popup.tags-popup .tp-scroll { flex: 1; min-width: 0; overflow-y: auto; max-height: 330px; }
 .f-popup.tags-popup .tp-empty { padding: 12px 16px; color: var(--text3); font-size: 12px; }
 .tags-cluster .cluster { padding: 0 12px; margin-bottom: 12px; }
 .tags-cluster .cluster-name { margin: 0 0 4px 4px; line-height: 1.6; font-size: 12px; color: var(--text3); }
@@ -2845,7 +2870,7 @@ body.light .tags-cluster .tag:hover { background: rgba(229, 229, 229, .75); colo
 body.light .tags-cluster .tag.selected { background: rgba(229, 229, 229, .75); color: #737373; box-shadow: inset 1px 1px 0 0 rgba(0, 0, 0, .05); }
 .tags-cluster .tag .tag-count { margin-left: 8px; color: var(--text3); font-weight: 300; font-size: 12px; }
 .f-popup.tags-popup .elevator {
-  width: 44px; margin: 0; padding: 8px 0; list-style: none;
+  width: 44px; flex: 0 0 44px; margin: 0; padding: 8px 0; list-style: none;
   border-left: 1px solid rgba(64, 64, 64); overflow-y: auto;
 }
 body.light .f-popup.tags-popup .elevator { border-color: rgba(229, 229, 229); }
@@ -2930,6 +2955,9 @@ body.light .insp-switch .track { background-color: rgba(0, 0, 0, .2); }
   .tag-mgr-ghead .tmg-name { font-size: 17px; }
   .tag-mgr-ghead .tmg-count { font-size: 17px; }
   .tm-tag-count { font-size: 17px; }
+  .tag-mgr-bar .tm-search-box { height: 40px; width: 100%; max-width: 320px; }
+  .tag-mgr-bar .tm-search { font-size: 17px; }
+  .tag-mgr-bar .tm-search-clear { font-size: 14px; }
   #inspector > header > .title { font-size: 17px; }
   .insp-badge { font-size: 17px; }
   .insp-field .k, .insp-field .label { font-size: 17px; }
@@ -3110,3 +3138,51 @@ body.light .insp-switch .track { background-color: rgba(0, 0, 0, .2); }
 .f-popup.tags-popup.aside .tp-body { flex: 1 1 auto; min-height: 0; }
 .f-popup.tags-popup.aside .tp-scroll { flex: 1 1 auto; max-height: none; }
 .f-popup.tags-popup.aside .bottom-bar { flex: 0 0 auto; }
+
+/* ===== 手机竖屏补强（P0-P1）：⋯ 操作按钮 / 裁剪 / 视频速度循环 / 导入 FAB / RGB Parade ===== */
+.thumb-box { position: relative; }
+.cell-more {
+  display: none; position: absolute; top: 6px; right: 6px; width: 26px; height: 26px;
+  border-radius: 50%; border: none; background: rgba(0, 0, 0, 0.45); color: #fff;
+  font-size: 15px; line-height: 1; align-items: center; justify-content: center;
+  cursor: pointer; z-index: 3; backdrop-filter: blur(2px);
+}
+.cell-more:hover { background: rgba(0, 0, 0, 0.68); }
+@media (max-width: 768px) {
+  .cell-more { display: flex; }
+}
+
+/* 查看器视频控制：播放速度 / 循环（右上角悬浮，不遮挡底部进度条） */
+.pv-vidctrls { position: absolute; top: 10px; right: 10px; display: flex; gap: 6px; z-index: 5; opacity: 0.92; }
+.pv-vidctrls .btn.on { background: var(--accent, #6e5df6); color: #fff; }
+
+/* 图片裁剪：拖框选区 + 底部操作条 */
+.pv-crop-wrap { position: absolute; inset: 0; z-index: 40; cursor: crosshair; touch-action: none; }
+.pv-crop-rect {
+  position: absolute; border: 2px dashed #fff; background: rgba(110, 93, 246, 0.18);
+  box-shadow: 0 0 0 9999px rgba(0, 0, 0, 0.35); display: none;
+}
+.pv-crop-rect.on { display: block; }
+.pv-crop-bar {
+  position: absolute; left: 0; right: 0; bottom: 12px; display: flex; gap: 10px;
+  justify-content: center; align-items: center; cursor: default;
+}
+
+/* 检查器直方图区 RGB Parade */
+.hist-caption { margin: 10px 0 4px; font-size: 12px; color: var(--text2); }
+.hist-parade canvas { width: 100%; border-radius: 6px; }
+
+/* 手机端浮动导入按钮（＋：导入文件 / 导入文件夹 / 拍照上传） */
+#mFab { display: none; position: fixed; right: 16px; bottom: calc(64px + env(safe-area-inset-bottom, 0px)); z-index: 60; }
+@media (max-width: 768px) { #mFab { display: block; } }
+#mFabBtn {
+  width: 52px; height: 52px; border-radius: 50%; border: none;
+  background: var(--accent, #6e5df6); color: #fff; font-size: 26px;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.28); cursor: pointer;
+}
+#mFabMenu { position: absolute; right: 0; bottom: 60px; display: flex; flex-direction: column; gap: 8px; }
+#mFabMenu button {
+  padding: 10px 14px; border-radius: 10px; border: 1px solid rgba(128, 128, 128, 0.25);
+  background: #23232b; color: #eee; font-size: 14px; white-space: nowrap;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.25); cursor: pointer;
+}

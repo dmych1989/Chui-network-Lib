@@ -82,6 +82,23 @@ function isLocalReq(req) {
   const a = req.socket.remoteAddress || '';
   return a === '127.0.0.1' || a === '::1' || a === '::ffff:127.0.0.1';
 }
+// 局域网地址优选：真局域网网段（192.168/10/172.16-31）优先，其次 Tailscale 等虚拟网段（100.64-127）
+function bestLanIP() {
+  const score = ip => {
+    if (/^192\.168\./.test(ip)) return 0;
+    if (/^10\./.test(ip)) return 1;
+    if (/^172\.(1[6-9]|2\d|3[01])\./.test(ip)) return 2;
+    if (/^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(ip)) return 3;
+    return 4;
+  };
+  return lanIPs().slice().sort((a, b) => score(a) - score(b))[0] || '127.0.0.1';
+}
+// 密钥脱敏显示：首4 + **** + 末4（过短的整段打码）；含 **** 的提交值视为「未改动」保留原密钥
+function maskKey(k) {
+  const s = String(k || '');
+  if (!s) return '';
+  return s.length <= 8 ? '****' : s.slice(0, 4) + '****' + s.slice(-4);
+}
 
 // 共享：主机对单个文件/文件夹点击共享（文件夹含子树）；局域网用户对共享项可编辑保存（文本内容），删除始终禁止
 function fileLanEditable(f) {
@@ -98,45 +115,44 @@ function fileLanEditable(f) {
   return false;
 }
 
-// 本地删除同步：外部（资源管理器）删掉的文件/文件夹，在拉取 /api/state 时核对存在性并从库移除（3 秒节流）
+// 本地删除同步：外部（资源管理器）删掉的文件/文件夹，在拉取 /api/state 时核对存在性并从库移除（3 秒节流）。
+// 关键：缺失必须持续超过宽限期（SWEEP_GRACE_MS）才移除——「移动文件」时旧路径会短暂消失，
+// 若立即移除条目并清缩略图，等 fs.watch 去抖对账（2s）做移动配对时已无旧条目可配，
+// 只能按新文件重建（新 id）→ 缩略图消失、标签/评分等标注丢失（缩略图丢失的根因）。
+const SWEEP_GRACE_MS = 8000;
+const _missingSince = new Map();   // 'f:<id>' / 'd:<id>' → 首次发现缺失的时间戳（仅内存）
 let _lastSweep = 0;
+let _lastMirrorSync = 0;           // 低频后台镜像对账（兜底 watcher 漏事件）
 function sweepMissingFiles() {
   const now = Date.now();
   if (now - _lastSweep < 3000) return;
   _lastSweep = now;
   let changed = false;
-  // 文件：物理文件不存在 → 移除条目（回收站条目不动）
+  // 文件：物理文件不存在且缺失持续超过宽限期 → 移除条目（回收站条目不动）
   const alive = [];
   for (const f of state.files) {
     if (f.trashed) { alive.push(f); continue; }
     let ok = true;
     try { ok = fs.existsSync(path.join(FILES_DIR, f.path)); } catch {}
-    if (ok) alive.push(f);
-    else {
-      changed = true;
-      try { fs.unlinkSync(path.join(THUMBS_DIR, f.id + '.webp')); } catch {}
-    }
+    const key = 'f:' + f.id;
+    if (ok) { _missingSince.delete(key); alive.push(f); continue; }
+    const t0 = _missingSince.get(key);
+    if (t0 === undefined) { _missingSince.set(key, now); alive.push(f); continue; }   // 首次发现缺失：只记时间，等移动对账
+    if (now - t0 < SWEEP_GRACE_MS) { alive.push(f); continue; }                       // 宽限期内保留条目（含缩略图）
+    _missingSince.delete(key);
+    changed = true;
+    try { fs.unlinkSync(path.join(THUMBS_DIR, f.id + '.webp')); } catch {}
   }
   if (changed) state.files = alive;
-  // 文件夹：标准库下实体目录被删 → 移除该文件夹及其全部子孙（含归属文件）
-  if (LIB_MODE === 'standard') {
-    const gone = new Set();
-    for (const fd of state.folders) {
-      if (fd.id === 'root') continue;
-      try { if (!fs.existsSync(path.join(FILES_DIR, folderRelPath(fd.id)))) gone.add(fd.id); } catch {}
-    }
-    if (gone.size) {
-      let ch = true;
-      while (ch) {
-        ch = false;
-        for (const fd of state.folders) if (gone.has(fd.parentId) && !gone.has(fd.id)) { gone.add(fd.id); ch = true; }
-      }
-      state.folders = state.folders.filter(fd => !gone.has(fd.id));
-      state.files = state.files.filter(f => !gone.has(f.folderId));
-      changed = true;
-    }
-  }
   if (changed) saveState();
+  // 文件夹的增删改【不再由这里清】：磁盘目录树以 syncStandardLib 的镜像对账为准。
+  // 过去这里按「名字链路径」判存活、缺失 8 秒就删文件夹条目并连坐删子孙与归属文件——
+  // 而 fs.watch 对深层目录的移动/改名经常漏事件，对账没跑就把索引误删（"拖动/改名后文件夹消失"的根因）。
+  // 兜底：低频后台静默镜像对账，保证磁盘为准最终一致，不依赖 watcher 不漏。
+  if (LIB_MODE === 'standard' && now - _lastMirrorSync > 60000) {
+    _lastMirrorSync = now;
+    syncStandardLib(true).catch(() => {});
+  }
 }
 
 // ---------- 状态 ----------
@@ -903,15 +919,22 @@ function userIgnoreFn() {
 // 目录树异步遍历 + 新文件分批登记（批间让出事件循环、增量落盘/索引、进度进任务中心），
 // 缩略图走限并发队列——建库收录几千个文件也不卡死，导入过程中界面可浏览已导入部分。
 // 返回 Promise<{added, removed, total}>；loadLibrary 里后台跑不阻塞，重建接口 await 完成。
-function syncStandardLib() {
+let syncRev = 0;   // 库内容同步代数：磁盘对账/手动刷新后递增，前端据此自动刷新
+let _syncBusy = false;
+function syncStandardLib(silent) {
   if (LIB_MODE !== 'standard') return Promise.resolve({ added: 0, removed: 0, total: 0 });
+  if (_syncBusy) return Promise.resolve({ added: 0, moved: 0, removed: 0, foldersRemoved: 0, total: state.files.length });
+  _syncBusy = true;
   return (async () => {
+    try {
     const userIgnore = userIgnoreFn();
     const known = new Map();                       // rel(path.sep) → file 条目
     for (const f of state.files) if (!f.trashed) known.set(path.normalize(f.path), f);
     const seen = new Set();
     // 文件夹链 → folderId（缺则补建，参考原版：磁盘文件夹树即库文件夹树）
     const chainMemo = new Map();
+    const seenFolderIds = new Set(['root']);
+    let folderAdded = 0;
     const folderIdOfChain = (chain) => {
       const key = chain.join(' ');
       if (chainMemo.has(key)) return chainMemo.get(key);
@@ -919,16 +942,23 @@ function syncStandardLib() {
       for (const name of chain) {
         cur = state.folders.find(x => x.parentId === parentId && x.name === name && !x.trashed);
         if (!cur) {
+          // 认领：资源管理器里移动过的同名文件夹（名同、父不同）复用原条目——保住 id/图标/排序/封面与子文件归属
+          cur = state.folders.find(x => x.name === name && !x.trashed && !seenFolderIds.has(x.id));
+          if (cur) cur.parentId = parentId;
+        }
+        if (!cur) {
           cur = { id: 'f' + uid(), name, parentId, coverFileId: null, pinned: false, icon: '', iconColor: '', showSubEntries: null, createdAt: Date.now() };
           state.folders.push(cur);
+          folderAdded++;
         }
+        seenFolderIds.add(cur.id);
         parentId = cur.id;
       }
       const id = cur ? cur.id : 'root';
       chainMemo.set(key, id);
       return id;
     };
-    const job = jobStart('扫描导入素材', 0);
+    const job = silent ? { id: '', libId: '', name: '', total: 0, done: 0, status: 'running', error: '', startedAt: 0, finishedAt: 0 } : jobStart('扫描导入素材', 0);
     const pending = [];
     // 异步遍历目录树（每 32 个目录让出一次事件循环）；空子文件夹也镜像（磁盘子文件夹与软件内目录 1:1）
     const stack = [[FILES_DIR, []]];
@@ -950,10 +980,32 @@ function syncStandardLib() {
       if ((++dirs & 31) === 0) await new Promise(r => setImmediate(r));
     }
     job.total = pending.length;
-    // 新文件分批登记（缩略图入限并发队列，不再一口气全部压上）
+    // 磁盘上已消失的文件先做「身份保留」配对：同 size+mtime 视为同一文件（资源管理器里移动/改名不丢标注，
+    // 只换路径/所属文件夹）；配不上的才视为真删除
+    const vanished = [];
+    for (const [rel, f] of known) if (!seen.has(rel)) vanished.push(f);
+    const vanishIdx = new Map();
+    for (const f of vanished) {
+      const k = `${f.size}:${f.mtime}`;
+      if (!vanishIdx.has(k)) vanishIdx.set(k, []);
+      vanishIdx.get(k).push(f);
+    }
+    const movedSet = new Set();
+    // 新文件分批登记（缩略图入限并发队列，不再一口气全部压上）；命中移动配对的原条目直接迁址
     await runBatches(pending, job, async (it) => {
       let st = null;
       try { st = await fsp.stat(it.abs2); } catch { return; }
+      const k = `${st.size}:${st.mtimeMs}`;
+      const cand = vanishIdx.get(k);
+      if (cand && cand.length) {
+        const f = cand.shift();
+        f.path = it.rel;
+        f.name = path.basename(it.rel);
+        f.mtime = st.mtimeMs;
+        f.folderId = folderIdOfChain(it.chain);
+        movedSet.add(f);
+        return;
+      }
       const ext = (path.extname(it.rel).slice(1) || '').toLowerCase();
       const f = {
         id: uid() + uid(), name: path.basename(it.rel), path: it.rel, ext, type: typeOf(ext), size: st.size,
@@ -965,20 +1017,62 @@ function syncStandardLib() {
       state.files.push(f);
       makeThumb(f);
     }, 24);
-    // 磁盘上已消失的文件：移出索引
+    // 配对后仍无去处的：磁盘真删了，移出索引
     let removed = 0;
-    for (const [rel, f] of known) {
-      if (!seen.has(rel)) {
-        state.files = state.files.filter(x => x.id !== f.id);
-        removed++;
-        try { fs.rmSync(path.join(THUMBS_DIR, f.id + '.webp'), { force: true }); } catch {}
-      }
+    for (const f of vanished) {
+      if (movedSet.has(f)) continue;
+      state.files = state.files.filter(x => x.id !== f.id);
+      removed++;
+      try { fs.rmSync(path.join(THUMBS_DIR, f.id + '.webp'), { force: true }); } catch {}
+    }
+    // 文件夹对账：本轮磁盘遍历没见过的条目才移除；移除前按名字链再核对一次磁盘——
+    // 扫描中途被改名会产生「幽灵条目」抢占 seen 名额，这里保住真条目，避免误删刚移动/改名的文件夹
+    const staleFolders = state.folders.filter(x => {
+      if (x.id === 'root' || x.trashed || seenFolderIds.has(x.id)) return false;
+      try { if (fs.existsSync(path.join(FILES_DIR, folderRelPath(x.id)))) return false; } catch {}
+      return true;
+    });
+    if (staleFolders.length) {
+      const staleIds = new Set(staleFolders.map(x => x.id));
+      state.folders = state.folders.filter(x => !staleIds.has(x.id));
     }
     if (!job.total) job.total = job.done;
-    jobEnd(job, 'done');
+    if (!silent) jobEnd(job, 'done');
+    const changed = (pending.length - movedSet.size) || movedSet.size || removed || staleFolders.length || folderAdded;
+    if (changed) syncRev++;
     saveState(true);
-    return { added: pending.length, removed, total: state.files.length };
+    return { added: pending.length - movedSet.size, moved: movedSet.size, removed, foldersRemoved: staleFolders.length, total: state.files.length };
+    } finally { _syncBusy = false; }
   })();
+}
+
+// ---------- 磁盘监控：资源管理器内增删/移动文件与文件夹 → 自动对账（静默），前端按代数自动刷新 ----------
+const libWatchers = new Map();   // libId → FSWatcher
+const syncTimers = new Map();    // libId → debounce timer
+function startLibWatchers() {
+  for (const lib of config.libs) {
+    if (libWatchers.has(lib.id)) continue;
+    const dir = libDirOf(lib);
+    if (!dir || !fs.existsSync(dir)) continue;
+    try {
+      const w = fs.watch(dir, { recursive: true }, (ev, fn) => {
+        // 库内部缓存/状态（.pixcall*）的写入不触发（缩略图/落盘会自我触发，防循环）
+        if (fn && /(^|[\\/])\./.test(fn)) return;
+        clearTimeout(syncTimers.get(lib.id));
+        syncTimers.set(lib.id, setTimeout(() => {
+          syncTimers.delete(lib.id);
+          (async () => {
+            try {
+              const ctx = ensureRuntime(lib.id);
+              await ALS.run(ctx, async () => { await syncStandardLib(true); });
+            } catch (e) { console.error('[watch-sync]', lib.id, e.message); }
+          })();
+        }, 2000));
+      });
+      w.on('error', () => { try { w.close(); } catch {} libWatchers.delete(lib.id); });
+      libWatchers.set(lib.id, w);
+    } catch {}
+  }
 }
 
 // ---------- 资源库管理（HTTP API 与 MCP 共用逻辑） ----------
@@ -1277,6 +1371,37 @@ async function moveFileToFolder(f, folderId) {
 }
 
 function uid() { return crypto.randomBytes(6).toString('hex'); }
+
+// 磁盘改名（限定库内；重名加 (n) 前缀；非法字符替换）——AI 命名 / 标签后缀联动共用
+async function renameEntryOnDisk(f, newName, resetNameTags) {
+  const relDir = path.dirname(f.path) === '.' ? '' : path.dirname(f.path);
+  let name = String(newName).replace(/[\\/:*?"<>|]/g, '_');
+  let dest = safeInside(FILES_DIR, path.join(relDir, name));
+  if (!dest) return false;
+  if (fs.existsSync(dest)) { name = uniqName(path.dirname(dest), name); dest = path.join(path.dirname(dest), name); }
+  try {
+    await fsp.rename(path.join(FILES_DIR, f.path), dest);
+    f.path = path.relative(FILES_DIR, dest);
+    f.name = name;
+    f.ext = (path.extname(name).slice(1) || '').toLowerCase();
+    f.type = typeOf(f.ext);
+    if (resetNameTags) f.nameTags = [];
+    return true;
+  } catch { return false; }
+}
+// 标签↔文件名联动（与前端同一口径）：已包含不加、追加段记入 nameTags、多个用 _ 分隔
+async function nameTagAppendOnDisk(f, tname) {
+  const nt = Array.isArray(f.nameTags) ? f.nameTags.slice() : [];
+  if (nt.some(x => x.toLowerCase() === tname.toLowerCase())) return false;
+  if (f.name.toLowerCase().includes(tname.toLowerCase())) return false;
+  const dot = f.name.lastIndexOf('.');
+  const base = dot > 0 ? f.name.slice(0, dot) : f.name;
+  const ext = dot > 0 ? f.name.slice(dot) : '';
+  nt.push(tname);
+  const ok = await renameEntryOnDisk(f, base + '_' + tname + ext, false);
+  if (ok) f.nameTags = nt;
+  return ok;
+}
 
 // ---------- 文件分类 ----------
 const TYPES = {
@@ -1824,6 +1949,7 @@ const thumbQueue = [];
 let thumbActive = 0;
 const THUMB_CONC = 3;
 function makeThumb(file) {
+  if (file && !file.dominant && (file.type === 'image' || file.type === 'video')) ensurePalette(file);   // 顺带回填主色/色板（色盘搜索），已填即跳过
   return new Promise(resolve => {
     thumbQueue.push({ file, resolve, ctx: ctxNow() });
     pumpThumbQueue();
@@ -1968,7 +2094,7 @@ const PREVIEW_REGEN = new Set();
 const NEED_AUD_CONV = ['wma', 'mid', 'midi', 'amr', 'ape', 'wv', 'aiff', 'aif', 'au', 'voc'];
 const NEED_VID_CONV = ['ts', 'm2ts', 'mts', 'mpeg', 'mpg', 'rm', 'rmvb', 'vob', '3gp', '3g2', 'm2v'];
 
-async function makePreview(file) {
+async function makePreview(file, forceVideo) {
   const ext = (file.ext || '').toLowerCase();
   let out = null;
   // CAD 图纸（DXF 直接出图；DWG 先经 MiniCAD 内核离线转 DXF）→ 矢量 SVG 预览
@@ -2062,7 +2188,11 @@ async function makePreview(file) {
     } catch (e) { console.error('preview audio fail', file.name, e.message); return null; }
   }
   if (file.type === 'video') {
+    out = path.join(PREVIEWS_DIR, file.id + '.mp4');
+    // 已有转码/强制重编码产物直接用（浏览器解码失败后 ?re=1 的产物在此复用）
+    if (fs.existsSync(out) && fs.statSync(out).size > 0) return out;
     let need = NEED_VID_CONV.includes(ext);
+    if (!need && forceVideo) need = true;   // ?re=1：源码流损坏（浏览器解码器拒收视频包）时强制重编码
     if (!need && ffmpegPath) {
       // 浏览器解不动的编码（HEVC/MPEG-4 Part 2/AC3 等）会「有声无画」或整段报错，主动转成 H.264+AAC
       try {
@@ -2075,8 +2205,6 @@ async function makePreview(file) {
       } catch {}
     }
     if (!need) return null;
-    out = path.join(PREVIEWS_DIR, file.id + '.mp4');
-    if (fs.existsSync(out) && fs.statSync(out).size > 0) return out;
     try { fs.unlinkSync(out); } catch {}
     if (!ffmpegPath) return null;
     try {
@@ -2108,6 +2236,24 @@ async function makePreview(file) {
 
 function hexOf({ r, g, b }) {
   return '#' + [r, g, b].map(v => v.toString(16).padStart(2, '0')).join('');
+}
+
+// 主色/色板提取（色盘相似搜索的底数）：优先用已生成的缩略图（快、与肉眼观感一致），没有则解原图；
+// 图片/视频皆可。standard 库扫描建档不提色，靠这里回填；已填即跳过（幂等）。
+async function ensurePalette(f) {
+  if (!sharp || !f || f.dominant) return false;
+  if (f.type !== 'image' && f.type !== 'video') return false;
+  const thumb = path.join(THUMBS_DIR, f.id + '.webp');
+  const src = fs.existsSync(thumb) && fs.statSync(thumb).size > 0 ? thumb : path.join(FILES_DIR, f.path);
+  try {
+    const st = await sharp(src).stats();
+    if (st && st.dominant) f.dominant = hexOf(st.dominant);
+    const raw = await sharp(src).resize(8, 1, { fit: 'fill' }).removeAlpha().raw().toBuffer();
+    const pal = [];
+    for (let i = 0; i < raw.length; i += 3) pal.push('#' + [raw[i], raw[i + 1], raw[i + 2]].map(v => v.toString(16).padStart(2, '0')).join(''));
+    f.palette = pal.slice(0, 8);
+    return !!f.dominant;
+  } catch { return false; }
 }
 
 // ---------- 导入 ----------
@@ -2640,7 +2786,7 @@ Use resource-specific tools for entries, folders, tags, and boards. Use service-
 
 ## Available tools
 
-- Entries: \`list_entries\`, \`search_entries\`, \`count_entries\`, \`search_by_color\`, \`get_entry\`, \`get_entry_path\`, \`get_entry_url\`, \`update_entry\`, \`move_entries\`, \`trash_entry\`, \`restore_entry\`, \`delete_entry\`, \`add_entry_tags\`, \`remove_entry_tag\`, \`create_file\`, \`import_files\`.
+- Entries: \`list_entries\`, \`search_entries\`, \`count_entries\`, \`search_by_color\`, \`get_entry\`, \`get_entry_path\`, \`get_entry_url\`, \`download_file\`, \`read_file_base64\`, \`update_entry\`, \`move_entries\`, \`trash_entry\`, \`restore_entry\`, \`delete_entry\`, \`add_entry_tags\`, \`remove_entry_tag\`, \`create_file\`, \`import_files\`.
 - Folders: \`list_folders\`, \`create_folder\`, \`rename_folder\`, \`move_folder\`, \`set_folder_pin\`.
 - Tags / boards: \`list_tags\`, \`create_tag\`, \`update_tag\`, \`delete_tag\`, \`merge_tags\`, \`create_tag_group\`, \`update_tag_group\`, \`delete_tag_group\`, \`list_boards\`, \`create_board\`, \`update_board\`, \`delete_board\`.
 - Libraries: \`list_libraries\`, \`create_library\`, \`open_library\`, \`switch_library\`, \`delete_library\`, \`sync_library\`, \`rebuild_library\`. \`delete_library\` only removes the library from the list; it never deletes source files on disk.
@@ -2649,6 +2795,8 @@ Use resource-specific tools for entries, folders, tags, and boards. Use service-
 - External tools (pdfcraft-cli / solidcraft-cli / cadtools / minicad): \`list_external_tools\`, \`pdf_text\`, \`pdf_render\`, \`convert_to_gltf\`. PDF text/page rendering uses pdfcraft-cli (also backs up thumbnail/preview/text extraction); STEP/IGES/3MF conversion uses solidcraft-cli (glTF when the CLI supports it, otherwise STL mesh fallback); DWG viewing is wired through minicad (MiniCADDwgInspect --convert): DWG is converted to DXF offline and rendered by the ezdxf pipeline (thumbnails + preview), so \`dwg\` entries are viewable online like \`dxf\`. makedwg/dwg_audit cadtools remain registered but not wired.
 - Plugin tools: \`install_font\`, \`uninstall_font\`, \`list_user_fonts\`, \`convert_images\`, \`compress_images\`, \`batch_rename\`, \`transform_image\`, \`smart_apply_metadata\`.
 - Plugins / settings / app: \`list_plugins\`, \`toggle_plugin\`, \`update_settings\`, \`get_ai_settings\`, \`update_ai_settings\`, \`backup_database\`, \`get_app_info\`.
+
+- Library maintenance (idempotent bulk backfills, safe to re-run): \`apply_tag_filename_suffix\` (mirrors tag names into filenames per the library naming convention; dry-run by default, pass \`dry: false\` to apply), \`fill_color_palette\` (dominant color + palette for color search), \`fill_media_dimensions\` (width/height/duration).
 
 Tool parameter details, filter operators and response fields are defined by the MCP tool schemas and descriptions.
 
@@ -2660,6 +2808,8 @@ Tool parameter details, filter operators and response fields are defined by the 
 - Use \`trash_entry\` as the default deletion path because it is reversible. Use \`delete_entry\` only when the user explicitly requests permanent deletion and confirms the target.
 - Use \`add_entry_tags\` / \`remove_entry_tag\` for incremental tag changes. Do not use \`update_entry\` when it would replace the full tag set.
 - Use \`update_entry\` with \`hidden: true\` to move an entry into the privacy window; \`hidden: false\` brings it back.
+- \`get_entry\` width/height/duration are pre-filled for the whole library (PSD/PSB included); use \`get_media_info\` / \`get_entry_exif\` only for codec-level or camera details.
+- After adding tags in bulk, run \`apply_tag_filename_suffix\` so filenames follow the library convention (tag names appended to the filename, \`_\`-joined, extension untouched; already-present names are skipped and appended segments are tracked in nameTags, so removing a tag also removes its filename segment).
 `;
 
 function mcpEntryView(f) {
@@ -2761,7 +2911,7 @@ const MCP_TOOLS = [
     shortcuts: { type: 'object' }, sort: { type: 'object' } } } },
   { name: 'get_entry_exif', description: 'Get EXIF capture parameters of an image (camera / shutter / aperture / ISO / lens / GPS).', inputSchema: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'] } },
   { name: 'get_media_info', description: 'Get media info of an audio/video entry (duration / bitrate / codec / resolution).', inputSchema: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'] } },
-  { name: 'transform_image', description: 'Rotate / flip / adjust brightness of an image (writes back to file and rebuilds thumbnail).', inputSchema: { type: 'object', properties: { id: { type: 'string' }, rotate: { type: 'number' }, flip: { type: 'boolean' }, flop: { type: 'boolean' }, brightness: { type: 'number' } }, required: ['id'] } },
+  { name: 'transform_image', description: 'Rotate / flip / crop / adjust brightness of an image (writes back to file and rebuilds thumbnail).', inputSchema: { type: 'object', properties: { id: { type: 'string' }, rotate: { type: 'number' }, flip: { type: 'boolean' }, flop: { type: 'boolean' }, brightness: { type: 'number' }, crop: { type: 'object', properties: { left: { type: 'number' }, top: { type: 'number' }, width: { type: 'number' }, height: { type: 'number' } } } }, required: ['id'] } },
   { name: 'set_audio_cover_thumbnail', description: 'Use an audio file embedded cover art as its thumbnail.', inputSchema: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'] } },
   { name: 'rebuild_library', description: 'Rescan the library files directory and rebuild the library, keeping existing annotations.', inputSchema: { type: 'object', properties: {} } },
   { name: 'get_app_info', description: 'Get application and library information.', inputSchema: { type: 'object', properties: {} } },
@@ -2796,8 +2946,24 @@ const MCP_TOOLS = [
   { name: 'pdf_text', description: 'Extract PDF text in reading order via pdfcraft-cli (whole doc: pages separated by form feed).', inputSchema: { type: 'object', properties: { id: { type: 'string' }, pages: { description: "Page spec like '1-3,5' or 2; omitted = whole document" } }, required: ['id'] } },
   { name: 'pdf_render', description: 'Render one PDF page to a cached PNG via pdfcraft-cli and return its URL.', inputSchema: { type: 'object', properties: { id: { type: 'string' }, page: { type: 'number' }, dpi: { type: 'number' } }, required: ['id'] } },
   { name: 'convert_to_gltf', description: 'Convert a STEP/IGES/3MF entry (id) or disk file (path) to glTF via solidcraft-cli; falls back to STL mesh when the CLI refuses glTF export. Returns product path / URL.', inputSchema: { type: 'object', properties: { id: { type: 'string' }, path: { type: 'string' } } } },
-  { name: 'list_external_tools', description: 'List detected external tools (pdfcraft-cli / solidcraft-cli / cadtools) with availability, version and capability notes.', inputSchema: { type: 'object', properties: {} } }
+  { name: 'list_external_tools', description: 'List detected external tools (pdfcraft-cli / solidcraft-cli / cadtools) with availability, version and capability notes.', inputSchema: { type: 'object', properties: {} } },
+  { name: 'apply_tag_filename_suffix', description: 'Append tag names to filenames per the library naming convention (tag names mirrored into the filename, joined with _, extension untouched; skipped when already present; appended segments tracked in nameTags). Idempotent. Dry-run by default.', inputSchema: { type: 'object', properties: {
+    dry: { type: 'boolean', description: 'default true = preview only (reports pending renames); set false to actually rename' } } } },
+  { name: 'fill_color_palette', description: 'Backfill dominant color + palette for image/video entries that lack them (idempotent, only fills gaps). Enables search_by_color.', inputSchema: { type: 'object', properties: {} } },
+  { name: 'fill_media_dimensions', description: 'Backfill width/height (images incl. PSD/PSB, videos) and duration (video/audio) for entries that lack them (idempotent, only fills gaps).', inputSchema: { type: 'object', properties: {
+    dry: { type: 'boolean', description: 'default false = apply; true = preview only' } } } }
 ];
+
+// MCP 工具调用库内批量运维端点：自环 HTTP 复用端点逻辑（本机回环即 local，鉴权口径一致）
+function selfApi(apiPath, body) {
+  return new Promise((ok, no) => {
+    const r = http.request({ host: '127.0.0.1', port: PORT, path: apiPath, method: 'POST', headers: { 'Content-Type': 'application/json' } }, res => {
+      let d = ''; res.on('data', c => d += c);
+      res.on('end', () => { try { ok(JSON.parse(d)); } catch (e) { no(e); } });
+    }).on('error', no);
+    r.end(JSON.stringify(body || {}));
+  });
+}
 
 async function mcpCallTool(name, a = {}) {
   const fById = id => state.files.find(x => x.id === id);
@@ -3135,6 +3301,15 @@ async function mcpCallTool(name, a = {}) {
       if (!sharp) throw new Error('图片处理组件不可用');
       const src = path.join(FILES_DIR, f.path);
       let img = sharp(src, { density: 96 });
+      const crMcp = a.crop;
+      if (crMcp && Number(crMcp.width) > 0 && Number(crMcp.height) > 0) {
+        img = img.extract({
+          left: Math.max(0, Math.round(Number(crMcp.left) || 0)),
+          top: Math.max(0, Math.round(Number(crMcp.top) || 0)),
+          width: Math.round(Number(crMcp.width)),
+          height: Math.round(Number(crMcp.height))
+        });
+      }
       if (a.rotate) img = img.rotate(Number(a.rotate) || 0);
       if (a.flip) img = img.flip();
       if (a.flop) img = img.flop();
@@ -3170,6 +3345,12 @@ async function mcpCallTool(name, a = {}) {
         return { ok: true };
       } catch (e) { fsp.unlink(outPng).catch(() => {}); throw new Error('该音频没有内嵌封面'); }
     }
+    case 'apply_tag_filename_suffix':     // 幂等补齐文件名标签后缀（默认 dry 试跑）
+      return await selfApi('/api/library/tag-suffix', { dry: a.dry === undefined ? true : !!a.dry });
+    case 'fill_color_palette':            // 主色/色板回填（色盘相似搜索底数）
+      return await selfApi('/api/library/palette-fill', {});
+    case 'fill_media_dimensions':         // 宽高/时长回填
+      return await selfApi('/api/library/media-fill', { dry: !!a.dry });
     case 'rebuild_library': case 'sync_library': {
       if (LIB_MODE === 'standard') { const r = await syncStandardLib(); return { ok: true, total: state.files.length, added: r.added, removed: r.removed }; }
       const names = await fsp.readdir(FILES_DIR).catch(() => []);
@@ -3743,7 +3924,7 @@ async function handleApi(req, res, url, sid) {
   // ---- 状态 ----
   if (p === '/api/state' && method === 'GET') {
     sweepMissingFiles();   // 本地（资源管理器）删除同步：外部删掉的文件/文件夹即时从库里移除
-    const out = Object.assign({}, state, { library: config.libs.find(l => l.id === ctxNow().id) || config.libs.find(l => l.id === config.current) });
+    const out = Object.assign({}, state, { syncRev, library: config.libs.find(l => l.id === ctxNow().id) || config.libs.find(l => l.id === config.current) });
     out.folders = state.folders.filter(f => !f.trashed);   // 废纸篓中的文件夹不出现在文件夹树
     out.lanReadOnly = !local;   // 局域网用户只读（本机为 false）
     if (local) out.rootDir = FILES_DIR;   // 本机访问时提供素材根目录绝对路径（复制文件路径用）
@@ -3870,7 +4051,7 @@ async function handleApi(req, res, url, sid) {
     const f = state.files.find(x => x.id === mFile[1]);
     if (!f) return json(res, { error: 'not found' }, 404);
     const b = await readBody(req);
-    const allow = ['rating', 'color', 'tags', 'favorite', 'folderId', 'note', 'hidden', 'url', 'copyright'];
+    const allow = ['rating', 'color', 'tags', 'favorite', 'folderId', 'note', 'hidden', 'url', 'copyright', 'nameTags'];
     // 改名：磁盘同步改名（1:1）；重名加 `(n) ` 前缀
     if ('name' in b && b.name && b.name !== f.name) {
       const relDir = path.dirname(f.path) === '.' ? '' : path.dirname(f.path);
@@ -3891,6 +4072,32 @@ async function handleApi(req, res, url, sid) {
     if ('folderId' in b) await moveFileToFolder(f, b.folderId || 'root');
     saveState();
     return json(res, { ok: true, file: f });
+  }
+  // 复制副本（Ctrl+C / Ctrl+V 粘贴、"复制到文件夹"）：落盘新文件 + 新条目，副本继承标签/评分/颜色/备注等元数据
+  const mFileCopy = p.match(/^\/api\/file\/([\w-]+)\/copy$/);
+  if (mFileCopy && method === 'POST') {
+    const f = state.files.find(x => x.id === mFileCopy[1]);
+    if (!f) return json(res, { error: 'not found' }, 404);
+    const b = await readBody(req);
+    const folderId = b.folderId || 'root';
+    const src = path.join(FILES_DIR, f.path);
+    if (!fs.existsSync(src)) return json(res, { error: '源文件不在磁盘上' }, 400);
+    const tmp = path.join(APPDATA, 'uploads');
+    fs.mkdirSync(tmp, { recursive: true });
+    const tmpPath = path.join(tmp, Date.now() + '-copy-' + f.name.replace(/[\\/:*?"<>|]/g, '_'));
+    try {
+      await fsp.copyFile(src, tmpPath);
+      const nf = await importOne(tmpPath, folderId, { name: f.name });
+      for (const k of ['tags', 'rating', 'color', 'favorite', 'note', 'url', 'copyright', 'nameTags', 'hidden']) {
+        if (f[k] !== undefined && f[k] !== null) nf[k] = Array.isArray(f[k]) ? [...f[k]] : f[k];
+      }
+      saveState();
+      return json(res, { ok: true, file: nf });
+    } catch (e) {
+      return json(res, { error: '复制失败：' + (e.message || e.code || '磁盘操作失败') }, 500);
+    } finally {
+      await fsp.unlink(tmpPath).catch(() => {});
+    }
   }
   if (mFile && method === 'DELETE') {
     const f = state.files.find(x => x.id === mFile[1]);
@@ -4092,15 +4299,17 @@ async function handleApi(req, res, url, sid) {
     if (f) {
       const b = await readBody(req);
       const oldRel = folderRelPath(f.id);
-      if ('name' in b) f.name = b.name;
+      const prevName = f.name, prevParent = f.parentId;
       if ('order' in b) { const n = Number(b.order); if (Number.isFinite(n)) f.order = n; }
       if ('parentId' in b && b.parentId !== f.id) {
         // 防环：不能把文件夹移进它自己或它的子孙里
         if (folderTreeIds(f.id).has(b.parentId)) return json(res, { error: '不能移动到自己的子文件夹内' }, 400);
         f.parentId = b.parentId;
       }
+      if ('name' in b) f.name = b.name;
       // 1:1 目录树：同级重名消歧（改名/移动时）
-      if (('name' in b) || ('parentId' in b)) f.name = siblingFolderName(f.parentId || 'root', f.name, f.id);
+      const structChanged = ('name' in b) || ('parentId' in b);
+      if (structChanged) f.name = siblingFolderName(f.parentId || 'root', f.name, f.id);
       if ('coverFileId' in b) f.coverFileId = b.coverFileId;
       if ('pinned' in b) f.pinned = !!b.pinned;
       if ('hidden' in b) f.hidden = !!b.hidden;
@@ -4108,21 +4317,27 @@ async function handleApi(req, res, url, sid) {
       if ('icon' in b) f.icon = b.icon ? String(b.icon) : '';
       if ('iconColor' in b) f.iconColor = b.iconColor ? String(b.iconColor) : '';
       if ('showSubEntries' in b) f.showSubEntries = b.showSubEntries == null ? null : !!b.showSubEntries;
-      // 标准库：文件夹树随磁盘移动/改名
-      if (LIB_MODE === 'standard' && oldRel && (('name' in b) || ('parentId' in b))) {
-        try {
-          const dest = path.join(FILES_DIR, folderRelPath(f.id));
-          if (path.normalize(dest) !== path.normalize(path.join(FILES_DIR, oldRel))) {
+      // 标准库：文件夹树随磁盘移动/改名——【磁盘先改，成功才提交】；失败整体回滚并把原因报给界面
+      // （此前 try{}catch{} 吞掉 EPERM/占用等失败：索引与磁盘分叉 → 对账按磁盘清掉条目 → "文件夹消失"）
+      if (LIB_MODE === 'standard' && oldRel && structChanged) {
+        const dest = path.join(FILES_DIR, folderRelPath(f.id));
+        if (path.normalize(dest) !== path.normalize(path.join(FILES_DIR, oldRel))) {
+          try {
             fs.mkdirSync(path.dirname(dest), { recursive: true });
             fs.renameSync(path.join(FILES_DIR, oldRel), dest);
-            for (const x of state.files) {
-              const np = path.normalize(x.path);
-              const pre = path.normalize(oldRel) + path.sep;
-              if (np.startsWith(pre)) x.path = path.join(folderRelPath(f.id), np.slice(pre.length));
-              else if (np === path.normalize(oldRel)) x.path = path.join(folderRelPath(f.id), path.basename(x.path));
-            }
+          } catch (e) {
+            f.name = prevName; f.parentId = prevParent;
+            saveState();
+            const busy = e && (e.code === 'EPERM' || e.code === 'EBUSY' || e.code === 'ENOTEMPTY');
+            return json(res, { error: busy ? '移动/改名失败：文件夹内有文件正被占用，请关闭预览/编辑后重试' : ('移动/改名失败：' + (e.message || e.code || '磁盘操作失败')) }, 500);
           }
-        } catch {}
+          for (const x of state.files) {
+            const np = path.normalize(x.path);
+            const pre = path.normalize(oldRel) + path.sep;
+            if (np.startsWith(pre)) x.path = path.join(folderRelPath(f.id), np.slice(pre.length));
+            else if (np === path.normalize(oldRel)) x.path = path.join(folderRelPath(f.id), path.basename(x.path));
+          }
+        }
       }
       saveState();
     }
@@ -4463,7 +4678,8 @@ async function handleApi(req, res, url, sid) {
   if (mPrev && method === 'GET') {
     const f = state.files.find(x => x.id === mPrev[1]);
     if (!f) { res.writeHead(404); return res.end(); }
-    const out = await makePreview(f);
+    // ?re=1 强制重编码：源码流损坏（h264 参考帧坏等）时浏览器解码器拒收，前端回退链最后一招
+    const out = await makePreview(f, /[?&]re=1/.test(req.url || ''));
     if (out) {
       const mime = out.endsWith('.png') ? 'image/png' : out.endsWith('.mp3') ? 'audio/mpeg'
         : out.endsWith('.mp4') ? 'video/mp4' : out.endsWith('.webp') ? 'image/webp'
@@ -4579,6 +4795,16 @@ async function handleApi(req, res, url, sid) {
     const src = path.join(FILES_DIR, f.path);
     try {
       let img = sharp(src, { density: 96 });
+      // 裁剪：选区为原图像素坐标（查看器裁剪框换算后传入），先裁剪再旋转/翻转
+      const cr = b.crop;
+      if (cr && Number(cr.width) > 0 && Number(cr.height) > 0) {
+        img = img.extract({
+          left: Math.max(0, Math.round(Number(cr.left) || 0)),
+          top: Math.max(0, Math.round(Number(cr.top) || 0)),
+          width: Math.round(Number(cr.width)),
+          height: Math.round(Number(cr.height))
+        });
+      }
       if (b.rotate) img = img.rotate(Number(b.rotate) || 0);
       if (b.flip) img = img.flip();
       if (b.flop) img = img.flop();
@@ -5079,75 +5305,190 @@ async function handleApi(req, res, url, sid) {
     return json(res, { ok: true, kept: keep.id, merged: removes.length });
   }
 
-  // ---- 智能管理插件：应用智能生成的元信息 ----
+  // ---- 智能管理插件：应用智能生成的元信息（支持 task 分功能：tag/describe/name/rename/analyze/text/vision）----
+  // （共用助手 renameEntryOnDisk / nameTagAppendOnDisk 定义在文件后部）
   if (p === '/api/smart/apply' && method === 'POST') {
     const b = await readBody(req);
     const ai = state.settings.ai || {};
+    const task = String(b.task || '');   // 空 = 旧口径（本地标签 + AI/本地描述一次落齐）
     // 有效渠道参数：apiBase/apiKey/model 可整体覆盖，否则按 service 取 serviceBases/serviceKeys（'cloud' 视同 'zhipu'）
     const aiSvc = ai.service === 'cloud' ? 'zhipu' : (ai.service || '');
     const aiBase = String(ai.apiBase || (ai.serviceBases && ai.serviceBases[aiSvc]) || (aiSvc === 'zhipu' ? 'https://open.bigmodel.cn/api/paas/v4' : '')).replace(/\/$/, '');
     const aiKey = ai.apiKey || (ai.serviceKeys && ai.serviceKeys[aiSvc]) || '';
-    const aiModel = ai.model || 'GLM-4v-Flash';
-    const applied = [];
+    const aiModel = ai.model || 'GLM-4V-Flash';
+    // 各功能默认提示词（「偏好设置 → 智能」里可自定义覆盖 tag/rename/describe/vision）
+    const TASK_DEF = {
+      tag: { pk: 'tag', def: '为这个素材生成 3-6 个简短的中文标签，用逗号分隔，只输出标签：' },
+      describe: { pk: 'describe', def: '为这个素材生成一句简短的中文描述，只输出描述：' },
+      name: { pk: 'rename', def: '为这个素材起一个简短的中文名称（不含扩展名），只输出名称：' },
+      rename: { pk: 'rename', def: '根据素材内容重新起一个简短的中文文件名（不含扩展名），只输出名称：' },
+      analyze: { pk: 'describe', def: '分析这个素材的内容，输出简要分析（不超过 80 字）：' },
+      text: { pk: 'describe', def: '围绕这个素材生成一段简短介绍文案（不超过 80 字）：' },
+      vision: { pk: 'vision', def: '描述这张图片的内容，输出简要说明（不超过 80 字）：' }
+    };
+    // 调 AI（OpenAI 兼容接口；vision 任务附缩略图给视觉模型）；失败返回 ''
+    const aiChat = async (f, def, model) => {
+      if (!(ai.enabled && aiBase)) return '';
+      const prompt = String((ai.prompts && ai.prompts[def.pk]) || def.def).trim() || def.def;
+      const info = `\n文件名：${f.name}，类型：${f.type}，大小：${f.size}字节`;
+      let content = prompt + info;
+      if (task === 'vision') {
+        content = [{ type: 'text', text: prompt + info }];
+        try {
+          const th = path.join(THUMBS_DIR, f.id + '.webp');
+          const src = fs.existsSync(th) && fs.statSync(th).size > 0 ? th : path.join(FILES_DIR, f.path);
+          const st = fs.statSync(src);
+          if (st.size < 4 * 1048576) {
+            const mime = src.endsWith('.webp') ? 'image/webp' : (MIME['.' + f.ext] || 'image/jpeg');
+            content.push({ type: 'image_url', image_url: { url: `data:${mime};base64,${(await fsp.readFile(src)).toString('base64')}` } });
+          }
+        } catch {}
+      }
+      try {
+        const ctrl = new AbortController();
+        const timer = setTimeout(() => ctrl.abort(), 30000);
+        const r = await fetch(aiBase + '/chat/completions', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', ...(aiKey ? { Authorization: 'Bearer ' + aiKey } : {}) },
+          body: JSON.stringify({ model: model || aiModel, messages: [{ role: 'user', content }] }),
+          signal: ctrl.signal
+        });
+        clearTimeout(timer);
+        const j = await r.json();
+        return String(j?.choices?.[0]?.message?.content || '').trim();
+      } catch { return ''; }
+    };
+    const results = [];
+    const createdTags = [];   // 本次新建的标签对象，随结果返回给前端实时合并进标签库
     for (const id of (b.ids || [])) {
       const f = state.files.find(x => x.id === id);
       if (!f) continue;
-      const tags = [], desc = [];
-      // 本地智能：类型 / 尺寸 / 主色 / 评分维度的元信息生成
-      const typeNames = { image: '图片', video: '视频', audio: '音频', pdf: 'PDF', doc: '文档', archive: '压缩包', font: '字体', other: '其他' };
-      tags.push(typeNames[f.type] || '其他');
-      if (f.width && f.height) {
-        const mp = (f.width * f.height / 1e6).toFixed(1);
-        desc.push(`分辨率 ${f.width}×${f.height}（${mp} 百万像素）`);
-        if (f.width > f.height) tags.push('横图'); else if (f.height > f.width) tags.push('竖图'); else tags.push('方图');
-        if (f.width * f.height >= 3840 * 2160) tags.push('4K+');
+      if (task === 'tag') {
+        // 智能打标签：优先 AI 生成标签，AI 不可用退回本地规则；挂标签并按库约定联动文件名后缀
+        let names = [];
+        const aiText = await aiChat(f, TASK_DEF.tag, ai.tasks?.tag?.model);
+        if (aiText) names = aiText.split(/[,，、;；\s]+/).map(s => s.trim()).filter(t => t && t.length <= 12).slice(0, 8);
+        if (!names.length) {
+          const typeNames = { image: '图片', video: '视频', audio: '音频', pdf: 'PDF', doc: '文档', archive: '压缩包', font: '字体', other: '其他' };
+          names.push(typeNames[f.type] || '其他');
+          if (f.width && f.height) {
+            if (f.width > f.height) names.push('横图'); else if (f.height > f.width) names.push('竖图'); else names.push('方图');
+            if (f.width * f.height >= 3840 * 2160) names.push('4K+');
+          }
+          if (f.size > 50 * 1048576) names.push('大文件');
+        }
+        const added = [];
+        for (const t of names) {
+          let tag = state.tags.find(x => x.name === t);   // 同名标签直接复用（不限组）
+          if (!tag) { tag = { id: 'tag' + uid(), name: t, groupId: 'tg-smart', color: '#34c759' }; state.tags.push(tag); createdTags.push(tag); }
+          if (!f.tags.includes(tag.id)) { f.tags.push(tag.id); added.push(t); }
+        }
+        for (const tname of added) await nameTagAppendOnDisk(f, tname);   // 标签↔文件名联动（与前端同一口径）
+        results.push({ id: f.id, tags: added });
+      } else if (task === 'describe' || task === 'analyze' || task === 'text' || task === 'vision') {
+        let text = await aiChat(f, TASK_DEF[task], ai.tasks?.[task]?.model);
+        if (!text && task !== 'vision') {
+          const desc = [];
+          if (f.width && f.height) desc.push(`分辨率 ${f.width}×${f.height}`);
+          if (f.dominant) desc.push(`主色 ${f.dominant}`);
+          if (f.mtime) desc.push(`修改于 ${new Date(f.mtime).toLocaleDateString('zh-CN')}`);
+          text = desc.join('，');
+        }
+        if (text) f.note = text;
+        results.push({ id: f.id, note: f.note });
+      } else if (task === 'name' || task === 'rename') {
+        let newName = await aiChat(f, TASK_DEF[task], ai.tasks?.[task]?.model);
+        newName = String(newName || '').split('\n')[0].trim().replace(/[\\/:*?"<>|]/g, '_').slice(0, 120);
+        if (newName) {
+          const dot = f.name.lastIndexOf('.');
+          const ext = dot > 0 ? f.name.slice(dot) : '';   // 保留扩展名
+          await renameEntryOnDisk(f, newName + ext, true);
+        }
+        results.push({ id: f.id, name: f.name });
+      } else {
+        // 旧口径（无 task）：本地智能标签 + AI/本地描述一次落齐
+        const typeNames = { image: '图片', video: '视频', audio: '音频', pdf: 'PDF', doc: '文档', archive: '压缩包', font: '字体', other: '其他' };
+        const tags = [typeNames[f.type] || '其他'], desc = [];
+        if (f.width && f.height) {
+          const mp = (f.width * f.height / 1e6).toFixed(1);
+          desc.push(`分辨率 ${f.width}×${f.height}（${mp} 百万像素）`);
+          if (f.width > f.height) tags.push('横图'); else if (f.height > f.width) tags.push('竖图'); else tags.push('方图');
+          if (f.width * f.height >= 3840 * 2160) tags.push('4K+');
+        }
+        if (f.size > 50 * 1048576) tags.push('大文件');
+        if (f.dominant) desc.push(`主色 ${f.dominant}`);
+        if (f.mtime) desc.push(`修改于 ${new Date(f.mtime).toLocaleDateString('zh-CN')}`);
+        const aiText = await aiChat(f, { pk: 'describe', def: '为这个素材生成一句简短描述和若干标签，用逗号分隔：' }, '');
+        f.note = aiText || desc.join('，') || f.note;
+        for (const t of tags) {
+          let tag = state.tags.find(x => x.name === t && x.groupId === 'tg-smart');
+          if (!tag) { tag = { id: 'tag' + uid(), name: t, groupId: 'tg-smart', color: '#34c759' }; state.tags.push(tag); createdTags.push(tag); }
+          if (!f.tags.includes(tag.id)) f.tags.push(tag.id);
+        }
+        results.push({ id: f.id, note: f.note, tags });
       }
-      if (f.size > 50 * 1048576) tags.push('大文件');
-      if (f.dominant) desc.push(`主色 ${f.dominant}`);
-      if (f.mtime) desc.push(`修改于 ${new Date(f.mtime).toLocaleDateString('zh-CN')}`);
-      // AI 增强：OpenAI 兼容接口（智谱 GLM / Ollama / LM Studio / 自定义）生成描述
-      let aiText = '';
-      if (ai.enabled && aiBase) {
-        try {
-          const ctrl = new AbortController();
-          const timer = setTimeout(() => ctrl.abort(), 20000);
-          const r = await fetch(aiBase + '/chat/completions', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json', ...(aiKey ? { Authorization: 'Bearer ' + aiKey } : {}) },
-            body: JSON.stringify({
-              model: aiModel,
-              messages: [{ role: 'user', content: `${ai.prompts?.describe || ai.prompts?.desc || '为这个素材生成一句简短描述和若干标签，用逗号分隔：'}\n文件名：${f.name}，类型：${f.type}，大小：${f.size}字节` }]
-            }),
-            signal: ctrl.signal
-          });
-          clearTimeout(timer);
-          const j = await r.json();
-          aiText = j?.choices?.[0]?.message?.content || '';
-        } catch {}
-      }
-      const text = (aiText || desc.join('，'));
-      f.note = text || f.note;
-      for (const t of tags) {
-        let tag = state.tags.find(x => x.name === t && x.groupId === 'tg-smart');
-        if (!tag) { tag = { id: 'tag' + uid(), name: t, groupId: 'tg-smart', color: '#34c759' }; state.tags.push(tag); }
-        if (!f.tags.includes(tag.id)) f.tags.push(tag.id);
-      }
-      applied.push(f.id);
     }
-    if (!state.tagGroups.some(g => g.id === 'tg-smart')) state.tagGroups.push({ id: 'tg-smart', name: '智能生成', color: '#34c759', order: state.tagGroups.length });
+    const createdGroups = [];
+    if (!state.tagGroups.some(g => g.id === 'tg-smart')) { const g = { id: 'tg-smart', name: '智能生成', color: '#34c759', order: state.tagGroups.length }; state.tagGroups.push(g); createdGroups.push(g); }
+    // 每条结果带上最新文件对象：前端拿到即可就地合并显示（标签/描述/新名称），无需刷新页面
+    for (const r of results) r.file = state.files.find(f => f.id === r.id) || null;
     saveState();
-    return json(res, { ok: true, applied: applied.length, ids: applied });
+    return json(res, { ok: true, task: task || 'all', applied: results.length, ids: results.map(x => x.id), results, createdTags, createdGroups });
   }
 
   // ---- 智能 AI 设置（Ollama / LM Studio / OpenAI 兼容 / 云端占位） ----
   if (p === '/api/ai/settings' && method === 'GET') {
-    return json(res, { ok: true, ai: state.settings.ai || {} });
+    // 密钥一律脱敏返回（首4 + **** + 末4），不明文出库
+    const ai = JSON.parse(JSON.stringify(state.settings.ai || {}));
+    ai.apiKey = maskKey(ai.apiKey || '');
+    if (ai.serviceKeys) for (const k of Object.keys(ai.serviceKeys)) ai.serviceKeys[k] = maskKey(ai.serviceKeys[k] || '');
+    return json(res, { ok: true, ai });
   }
   if (p === '/api/ai/settings' && method === 'POST') {
     const b = await readBody(req);
-    state.settings.ai = Object.assign({}, state.settings.ai || {}, b.ai || b);
+    const cur = state.settings.ai || {};
+    const inc = Object.assign({}, b.ai || b);
+    // 含 **** 的提交值 = 前端显示的脱敏值（未改动），保留原密钥；空字符串 = 明确清空
+    const keepKey = (v, old) => (typeof v === 'string' && v.includes('****')) ? (old || '') : v;
+    if ('apiKey' in inc) inc.apiKey = keepKey(inc.apiKey, cur.apiKey);
+    if (inc.serviceKeys) {
+      const old = cur.serviceKeys || {};
+      inc.serviceKeys = Object.assign({}, old, Object.fromEntries(Object.entries(inc.serviceKeys).map(([k, v]) => [k, keepKey(v, old[k])])));
+    }
+    state.settings.ai = Object.assign({}, cur, inc);
     saveState();
-    return json(res, { ok: true, ai: state.settings.ai });
+    const out = JSON.parse(JSON.stringify(state.settings.ai));
+    out.apiKey = maskKey(out.apiKey || '');
+    if (out.serviceKeys) for (const k of Object.keys(out.serviceKeys)) out.serviceKeys[k] = maskKey(out.serviceKeys[k] || '');
+    return json(res, { ok: true, ai: out });
+  }
+  // ---- 智能 AI 连接测试：用当前渠道参数发一条最小对话，验证 Key/地址/模型可用 ----
+  if (p === '/api/ai/test' && method === 'POST') {
+    const b = await readBody(req).catch(() => ({}));
+    const ai = state.settings.ai || {};
+    const svc = String((b && b.service) || (ai.service === 'cloud' ? 'zhipu' : ai.service) || '').trim();
+    const base = String((b && b.apiBase) || ai.apiBase || (ai.serviceBases && ai.serviceBases[svc]) || (svc === 'zhipu' ? 'https://open.bigmodel.cn/api/paas/v4' : '')).replace(/\/$/, '');
+    // 提交的密钥含 **** = 脱敏显示值，忽略之，用库内原密钥
+    const rawKey = String((b && b.apiKey) || '');
+    const key = (rawKey.includes('****') ? '' : rawKey) || ai.apiKey || (ai.serviceKeys && ai.serviceKeys[svc]) || '';
+    const model = String((b && b.model) || ai.model || (svc === 'zhipu' ? 'GLM-4V-Flash' : '')).trim();
+    if (!base) return json(res, { ok: false, error: '未配置 API 地址' });
+    if (!model) return json(res, { ok: false, error: '未配置模型名称' });
+    try {
+      const t0 = Date.now();
+      const r = await fetch(base + '/chat/completions', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...(key ? { Authorization: 'Bearer ' + key } : {}) },
+        body: JSON.stringify({ model, messages: [{ role: 'user', content: '只回复两个字：正常' }], max_tokens: 16 })
+      });
+      const j = await r.json().catch(() => ({}));
+      const m = j && j.choices && j.choices[0] && j.choices[0].message;
+      const reply = m ? String(m.content || m.reasoning_content || '').slice(0, 80) : '';
+      if (!r.ok || j.error) return json(res, { ok: false, status: r.status, model, error: (j && j.error && (j.error.message || j.error.msg || JSON.stringify(j.error))) || ('HTTP ' + r.status) });
+      return json(res, { ok: true, model, ms: Date.now() - t0, reply });
+    } catch (e) {
+      return json(res, { ok: false, error: e.message });
+    }
   }
 
   // ---- 重建资源库（基于当前文件结构重建，丢失旧标注前需确认） ----
@@ -5197,12 +5538,136 @@ async function handleApi(req, res, url, sid) {
     return json(res, { ok: true, total: state.files.length, added });
   }
 
+  // ---- 批量：文件名追加标签后缀（幂等；dry=1 试跑只报不改）----
+  // 规则与前端「标签↔文件名同步」一致：每个标签名追加到主文件名后（多个用 _ 分隔），
+  // 文件名已含该标签名/已追加过不加，扩展名不动；追加段记入 nameTags（删标签时只摘这些段）。
+  if (p === '/api/library/tag-suffix' && method === 'POST') {
+    const b = await readBody(req).catch(() => ({}));
+    const dry = !!(b && b.dry);
+    let renamed = 0, unchanged = 0, failed = 0;
+    const samples = [];
+    for (const f of state.files) {
+      if (f.trashed) continue;
+      const tnames = (f.tags || []).map(t => (state.tags.find(x => x.id === t) || {}).name)
+        .map(s => String(s || '').trim()).filter(Boolean);
+      const nt = Array.isArray(f.nameTags) ? f.nameTags.slice() : [];
+      let newName = f.name;
+      let changed = false;
+      for (const tname of tnames) {
+        if (nt.some(x => x.toLowerCase() === tname.toLowerCase())) continue;
+        const dot = newName.lastIndexOf('.');
+        const base = dot > 0 ? newName.slice(0, dot) : newName;
+        const ext = dot > 0 ? newName.slice(dot) : '';
+        if (newName.toLowerCase().includes(tname.toLowerCase())) continue;   // 已包含的不加（含后缀，如 pdf/max 类标签）
+        nt.push(tname);
+        newName = base + '_' + tname + ext;
+        changed = true;
+      }
+      if (!changed) { unchanged++; continue; }
+      if (dry) {
+        renamed++;
+        if (samples.length < 20) samples.push({ from: f.name, to: newName });
+        continue;
+      }
+      // 磁盘改名（同 PATCH 口径：非法字符替换、重名加 (n) 前缀、限定库内）
+      const relDir = path.dirname(f.path) === '.' ? '' : path.dirname(f.path);
+      let name = String(newName).replace(/[\\/:*?"<>|]/g, '_');
+      let dest = safeInside(FILES_DIR, path.join(relDir, name));
+      if (dest) {
+        if (fs.existsSync(dest)) { name = uniqName(path.dirname(dest), name); dest = path.join(path.dirname(dest), name); }
+        try {
+          await fsp.rename(path.join(FILES_DIR, f.path), dest);
+          f.path = path.relative(FILES_DIR, dest);
+          f.name = name;
+          f.nameTags = nt;
+          renamed++;
+          if (samples.length < 20) samples.push({ from: newName, to: name });
+          continue;
+        } catch {}
+      }
+      failed++;
+    }
+    if (!dry && renamed) saveState();
+    return json(res, { ok: true, dry, renamed, unchanged, failed, samples });
+  }
+
+  // ---- 批量：回填主色/色板（色盘相似搜索的底数；幂等，只补空缺）----
+  if (p === '/api/library/palette-fill' && method === 'POST') {
+    let filled = 0, skipped = 0, failed = 0;
+    for (const f of state.files) {
+      if (f.trashed) continue;
+      if (f.type !== 'image' && f.type !== 'video') continue;
+      if (f.dominant) { skipped++; continue; }
+      if (await ensurePalette(f)) filled++; else failed++;
+    }
+    saveState();
+    return json(res, { ok: true, filled, skipped, failed, total: state.files.length });
+  }
+
+  // ---- 批量：回填媒体宽高/时长（get_entry 直接可取；幂等，只补空缺）----
+  if (p === '/api/library/media-fill' && method === 'POST') {
+    const b = await readBody(req).catch(() => ({}));
+    const dry = !!(b && b.dry);
+    let filled = 0, skipped = 0, failed = 0;
+    const samples = [], failSamples = [];
+    for (const f of state.files) {
+      if (f.trashed) continue;
+      const needDim = (f.type === 'image' || f.type === 'video') && (f.width == null || f.height == null);
+      const needDur = (f.type === 'video' || f.type === 'audio') && f.duration == null;
+      if (!needDim && !needDur) { skipped++; continue; }
+      const abs = path.join(FILES_DIR, f.path);
+      const add = {};
+      try {
+        if (f.type === 'image') {
+          if (needDim) {
+            let md = null;
+            try { md = await sharp(abs).metadata(); } catch {}
+            if (md && md.width && md.height) { add.width = md.width; add.height = md.height; }
+            else {
+              // sharp 不支持的格式（如 PSD/PSB）：按文件头解析宽高（'8BPS'+版本2+保留6+通道2+高4+宽4，大端）
+              try {
+                const fd = fs.openSync(abs, 'r');
+                const buf = Buffer.alloc(26);
+                fs.readSync(fd, buf, 0, 26, 0);
+                fs.closeSync(fd);
+                if (buf.toString('latin1', 0, 4) === '8BPS') {
+                  const w = buf.readUInt32BE(18), h = buf.readUInt32BE(14);
+                  if (w > 0 && h > 0) { add.width = w; add.height = h; }
+                }
+              } catch {}
+            }
+          }
+        } else if (needDim || needDur) {
+          const mi = await extractMediaInfo(abs);
+          if (needDur && mi.duration != null) add.duration = mi.duration;
+          if (needDim) {
+            const vs = (mi.streams || []).find(s => s.type === 'video' && s.width);
+            if (vs) { add.width = vs.width; add.height = vs.height; }
+          }
+        }
+      } catch {}
+      const got = Object.keys(add).length;
+      if (!got) { failed++; if (failSamples.length < 20) failSamples.push(`${f.name} [${f.type}/${f.ext}]`); continue; }
+      if (!dry) Object.assign(f, add);
+      filled++;
+      if (samples.length < 20) samples.push({ name: f.name, ...add });
+    }
+    if (!dry) { saveState(); syncRev++; }
+    return json(res, { ok: true, dry, filled, skipped, failed, total: state.files.length, samples, failSamples });
+  }
+
+  // ---- 磁盘同步代数（前端据此自动刷新；watcher/手动重建对账后递增）----
+  if (p === '/api/sync-status' && method === 'GET') {
+    startLibWatchers();   // 幂等：新建的库顺带挂上磁盘监控
+    return json(res, { ok: true, rev: syncRev });
+  }
+
   // ---- MCP 服务 ----
   if (p === '/api/mcp/info' && method === 'GET') {
     // 局域网只读用户不给 API Key（同 /api/settings）
     const apiKey = (local || hdrKey) ? config.apiKey : '';
     // URL 用请求主机名拼接：局域网客户端拿到的就是同网段可直接调用的 MCP 地址
-    return json(res, { ok: true, enabled: !!config.mcpEnabled, url: `http://${req.headers.host || '127.0.0.1:' + PORT}/mcp`, lanUrl: `http://${(lanIPs()[0] || '127.0.0.1')}:${PORT}/mcp`, apiKey });
+    return json(res, { ok: true, enabled: !!config.mcpEnabled, url: `http://${req.headers.host || '127.0.0.1:' + PORT}/mcp`, lanUrl: `http://${bestLanIP()}:${PORT}/mcp`, lanUrls: lanIPs().filter(ip => !ip.startsWith('169.254.')).map(ip => `http://${ip}:${PORT}/mcp`), apiKey });
   }
   if (p === '/api/mcp/skill' && method === 'GET') {
     res.writeHead(200, { 'Content-Type': 'text/markdown; charset=utf-8', 'Content-Disposition': 'attachment; filename="SKILL.md"' });
@@ -5217,6 +5682,8 @@ async function handleApi(req, res, url, sid) {
 for (const lib of config.libs) {
   try { migrateLegacyLibToStandard(libDirOf(lib)); } catch (e) { console.error('[migrate]', lib.id, e.message); }
 }
+// 磁盘监控：资源管理器内增删/移动文件与文件夹 → 自动对账（standard 库 1:1 镜像）
+startLibWatchers();
 loadLibrary(config.current);
 defaultCtx = libCtxById.get(config.current) || defaultCtx;
 
