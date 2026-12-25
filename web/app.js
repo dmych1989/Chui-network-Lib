@@ -8,7 +8,8 @@ const api = async (path, method = 'GET', body) => {
   // 只读的“刷新文件夹信息”（/library/rebuild：按磁盘实况刷新库信息，保留标注）、
   // 共享文件/文件夹的文本内容保存——服务端按共享状态裁决——除外）
   const isTextSave = method === 'POST' && /^\/file\/[\w-]+\/text$/.test(path);
-  if (isRO() && method !== 'GET' && path !== '/open-local' && path !== '/open' && path !== '/library/switch' && path !== '/library/rebuild' && !isTextSave && !/^\/file\/[\w-]+\/viewed$/.test(path)) {
+  const isUnlockOp = method === 'POST' && (/^\/file\/[\w-]+\/(auto-)?unlock$/.test(path) || /^\/folder\/[\w-]+\/unlock$/.test(path));
+  if (isRO() && method !== 'GET' && path !== '/open-local' && path !== '/open' && path !== '/reveal' && path !== '/library/switch' && path !== '/library/rebuild' && path !== '/archive/extract' && !isTextSave && !isUnlockOp && !/^\/file\/[\w-]+\/viewed$/.test(path)) {
     toast('局域网只读访问，不能修改资料库');
     return { ok: false, error: 'readonly' };
   }
@@ -43,7 +44,7 @@ let view = { nav: 'all', folderId: 'root', boardId: null, tagId: null };   // �
 let tabs = [{ id: 't1', view: { ...view } }];
 let activeTab = 0;
 let tabSeq = 1;
-let filters = { kw: '', kwField: 'name', folders: [], tags: [], types: [], shape: null, ratingMin: 0, size: null, date: null, duration: null, dateRange: null, matchMode: 'any' };
+let filters = { kw: '', kwField: 'name', folders: [], tags: [], types: [], shape: null, ratingMin: 0, size: null, date: null, dateType: 'imported', duration: null, dateRange: null, matchMode: 'any' };
 let sel = new Set();
 let currentList = [];
 let viewMode = 'grid';
@@ -54,6 +55,35 @@ let tasks = [];           // 任务中心：导入等后台任务 { id, name, to
 let pvIndex = -1, pvZoomLevel = 100, pvPan = { x: 0, y: 0 }, pvDrag = null, slideshowTimer = null, slideshowMs = 3000;
 let navHistory = [], navCursor = -1;
 let randomSampleIds = null;   // 随机浏览视图的抽样缓存
+
+// ===== 数据范围（命名空间）：本机 local / 局域网 lan / 网盘 cloud =====
+// 局域网网盘拖入的链接资源进「lan」，网盘同步预留「cloud」——文件、目录、标签、看板全按范围彼此隔离，与本机数据区别开
+let dataScope = 'local';
+try { dataScope = localStorage.getItem('chui.scope') || 'local'; } catch {}
+const scopeOf = x => (x && x.scope) || 'local';
+function setScope(s) {
+  dataScope = (s === 'lan' || s === 'cloud') ? s : 'local';
+  try { localStorage.setItem('chui.scope', dataScope); } catch {}
+  if (!state) return;
+  sel.clear();
+  view = { nav: 'all', folderId: 'root', boardId: null, tagId: null };
+  syncUrl(true);
+  renderAll();
+}
+// 侧栏顶部「数据范围」切换条：本机 / 局域网 / 网盘
+function updateScopeBar() {
+  const bar = $('#scopeBar');
+  if (!bar) return;
+  bar.querySelectorAll('[data-scope]').forEach(b => b.classList.toggle('on', b.dataset.scope === dataScope));
+}
+document.addEventListener('click', e => {
+  const b = e.target.closest && e.target.closest('#scopeBar [data-scope]');
+  if (b) setScope(b.dataset.scope);
+});
+// 文件夹树根节点名字：本机=库名称；局域网/网盘=范围名（数据命名空间标识）
+function scopeRootName() {
+  return dataScope === 'lan' ? '局域网' : dataScope === 'cloud' ? '网盘' : libName();
+}
 
 const TYPE_LABELS = { image: '图片', video: '视频', audio: '音频', pdf: 'PDF', doc: '文档', archive: '压缩包', font: '字体', other: '其他' };
 // 本地文件忽略规则默认值（与后端 DEFAULT_IGNORE_RULES 一致，对应原版「恢复默认规则」）
@@ -77,14 +107,60 @@ const TYPE_EXT = {
 const MODEL3D_EXTS = ['obj', 'stl', 'ply', '3ds', 'gltf', 'glb', 'fbx', 'dae'];
 // Web 端不自带解析器的 3D/参数化格式：走服务端 solidcraft 离线核转 STL/gltf
 const MODEL3D_CONV_EXTS = ['step', 'stp', 'iges', 'igs', '3mf', 'fcstd', '3dm'];
+// 文件类型筛选按「文件格式」区分（原版口径）：弹层按大类分组列出具体格式（JPG/PNG/MP4/PDF…），不是图片/视频大类
+const TYPE_FORMATS = [
+  ...Object.entries(TYPE_EXT).map(([k, exts]) => ({ label: TYPE_LABELS[k], exts })),
+  { label: '3D 模型', exts: [...MODEL3D_EXTS, ...MODEL3D_CONV_EXTS] },
+  { label: 'CAD / 工程', exts: ['dxf', 'dwg', 'max', 'skp', 'blend'] }
+];
+// 文件格式筛选只显示本库实际存在的格式：按当前数据范围内（本机/局域网/网盘）未删除文件的扩展名过滤，
+// 本库没有的格式不显示、整组为空则整组不显示（库数据未加载时回退完整清单）
+function visibleTypeFormats() {
+  if (!state || !Array.isArray(state.files)) return TYPE_FORMATS;
+  const have = new Set();
+  for (const f of state.files) {
+    if (f.trashed) continue;
+    if (scopeOf(f) !== dataScope) continue;
+    const e = (f.ext || '').toLowerCase();
+    if (e) have.add(e);
+  }
+  const groups = TYPE_FORMATS
+    .map(g => ({ label: g.label, exts: g.exts.filter(x => have.has(x)) }))
+    .filter(g => g.exts.length);
+  // 固定清单未收录的格式（srt/prproj/sldprt…）归入「其他」组，保证弹层与本库一一对应
+  const known = new Set(TYPE_FORMATS.flatMap(g => g.exts));
+  const rest = [...have].filter(x => !known.has(x)).sort();
+  if (rest.length) groups.push({ label: '其他', exts: rest });
+  return groups;
+}
+// 3D 查看器操作提示：手机端只支持手势（单指旋转 / 双指捏合缩放）
+const m3dTipText = () => (typeof isMobile === 'function' && isMobile()) ? '单指旋转 · 双指捏合缩放' : '拖动旋转 · 滚轮缩放';
 // 有真实缩略图的类型（服务端会出图：媒体 + PDF + CAD + .max 场景预览）：走 /api/thumb；其余展示大图标
 const THUMB_EXTS = ['pdf', 'dxf', 'dwg', 'max'];
+// 浏览器解不动的格式 → 服务端转码预览（renderPreview 与悬停预取共用一份清单）
+const PV_CONV_IMG = ['tif', 'tiff', 'psd', 'heic', 'heif', 'raw', 'cr2', 'nef', 'arw', 'dng', 'ai', 'eps', 'sketch', 'fig'];
+const PV_CONV_AUD = ['wma', 'mid', 'midi', 'amr', 'ape', 'wv', 'aiff', 'aif', 'au', 'voc'];
+const PV_CONV_VID = ['ts', 'm2ts', 'mts', 'mpeg', 'mpg', 'rm', 'rmvb', 'vob', '3gp', '3g2', 'm2v'];
+// 预览媒体地址（打开预览与悬停预取共用同一口径）
+function pvMediaUrl(f) {
+  const ext = (f.ext || '').toLowerCase();
+  if (state.settings.playOriginal && (f.type === 'video' || f.type === 'audio')) return `/api/raw/${f.id}`;
+  if (f.type === 'image' && PV_CONV_IMG.includes(ext)) return `/api/preview/${f.id}`;
+  if (f.type === 'audio' && PV_CONV_AUD.includes(ext)) return `/api/preview/${f.id}`;
+  if (f.type === 'video' && PV_CONV_VID.includes(ext)) return `/api/preview/${f.id}`;
+  return `/api/raw/${f.id}`;
+}
 function hasThumb(f) {
   return f.type === 'image' || f.type === 'video' || THUMB_EXTS.includes((f.ext || '').toLowerCase());
 }
 // 大图标占位（Windows 外壳文件类型图标，替代旧「白纸折角+小图标」样式）
-function iconBig(f, cls) {
-  return `<img class="${cls}" loading="lazy" src="/api/fileicon/${f.id}" alt="">`;
+// 音频文件：波纹图标（原版自带插件风格），不走外壳图标
+const AUDIO_WAVE_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 80 80"><rect x="6" y="34" width="4" height="12" rx="2" fill="#8b5cf6"/><rect x="13" y="28" width="4" height="24" rx="2" fill="#8b5cf6"/><rect x="20" y="20" width="4" height="40" rx="2" fill="#a78bfa"/><rect x="27" y="12" width="4" height="56" rx="2" fill="#8b5cf6"/><rect x="34" y="6" width="4" height="68" rx="2" fill="#a78bfa"/><rect x="41" y="12" width="4" height="56" rx="2" fill="#8b5cf6"/><rect x="48" y="20" width="4" height="40" rx="2" fill="#a78bfa"/><rect x="55" y="28" width="4" height="24" rx="2" fill="#8b5cf6"/><rect x="62" y="34" width="4" height="12" rx="2" fill="#8b5cf6"/></svg>`;
+function iconBig(f, cls, eager) {
+  if (f.type === 'audio') {
+    return `<img class="${cls}" ${eager ? 'loading="eager" fetchpriority="high"' : 'loading="lazy"'} decoding="async" src="data:image/svg+xml,${encodeURIComponent(AUDIO_WAVE_SVG)}" alt="">`;
+  }
+  return `<img class="${cls}" ${eager ? 'loading="eager" fetchpriority="high"' : 'loading="lazy"'} decoding="async" src="/api/fileicon/${f.id}" alt="">`;
 }
 
 function esc(s) {
@@ -105,7 +181,7 @@ function normUrl(v) {
 // 本地资源管理器路径：在服务器本机用 explorer 打开（只读动作，局域网只读模式也允许）
 async function openLocalPath(p) {
   const r = await api('/open-local', 'POST', { path: p });
-  if (r && r.ok) toast('已在资源管理器打开');
+  if (r && r.ok) toast(isRO() ? '已在服务器本机的资源管理器打开' : '已在资源管理器打开');
   else toast((r && r.error) || '打开失败');
 }
 // 库名称（文件夹树的总文件夹名字 = 库名称，参考原版）
@@ -212,7 +288,10 @@ function toast(msg) {
 
 /* ================= 初始化 ================= */
 async function init(opts) {
-  state = await api('/state');
+  // 首屏并行化：index.html 提前发起的 /api/state 预取与 app.js 下载/解析并行，这里直接取用（不重复请求）
+  const pre = window.__statePrefetch; window.__statePrefetch = null;
+  const preVal = pre ? await pre : null;
+  state = preVal || await api('/state');
   // 局域网只读端：主题/语义搜索/播放原始内容等界面偏好写不进服务端设置，按设备本地保存并在此恢复
   if (state.lanReadOnly) {
     for (const k of ['theme', 'semanticSearch', 'playOriginal', 'customAccent']) {
@@ -279,6 +358,7 @@ function startSyncPoll() {
 
 function renderAll() {
   renderTabbar();
+  updateScopeBar();
   renderSidebar();
   renderContent();
   applyMobileCols();   // 手机端列数偏好（默认 5 列）每次渲染后按存储值应用
@@ -298,7 +378,7 @@ function renderAll() {
 }
 
 /* ================= 侧栏 ================= */
-function countIn(fn) { return state.files.filter(f => !f.trashed && fn(f)).length; }
+function countIn(fn) { return state.files.filter(f => !f.trashed && scopeOf(f) === dataScope && fn(f)).length; }
 
 // 文件夹树展开状态：独立于 state 持久保存（后台任务轮询/刷新重拉 state 时展开状态不丢失）
 const TREE_OPEN_KEY = 'chui.treeOpen';
@@ -315,10 +395,10 @@ function renderSidebar() {
   if (q('all')) q('all').textContent = countIn(() => true);
   if (q('inbox')) q('inbox').textContent = countIn(f => f.folderId === 'root');
   if (q('recent')) q('recent').textContent = countIn(f => f.viewedAt && Date.now() - f.viewedAt <= 864e5);   // 最近打开：仅 24 小时内
-  if (q('tags')) q('tags').textContent = state.tags.length;
-  if (q('trash')) q('trash').textContent = state.files.filter(f => f.trashed).length;
-  if (q('boards')) q('boards').textContent = state.boards.length;
-  if (q('folders')) q('folders').textContent = state.folders.filter(f => f.id !== 'root').length;
+  if (q('tags')) q('tags').textContent = state.tags.filter(t => scopeOf(t) === dataScope).length;
+  if (q('trash')) q('trash').textContent = state.files.filter(f => f.trashed && scopeOf(f) === dataScope).length;
+  if (q('boards')) q('boards').textContent = state.boards.filter(b => scopeOf(b) === dataScope).length;
+  if (q('folders')) q('folders').textContent = state.folders.filter(f => f.id !== 'root' && scopeOf(f) === dataScope).length;
 
   $$('#sidebar [data-nav]').forEach(el => {
     const on = el.dataset.nav === 'all'
@@ -357,7 +437,7 @@ function renderSidebar() {
   if (bSec) bSec.classList.remove('hidden');
   const bh = $('#boardList');
   bh.innerHTML = '';
-  const boards = [...state.boards].sort((a, b) => (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0) || (a.sortOrder ?? 0) - (b.sortOrder ?? 0));
+  const boards = [...state.boards].filter(b => scopeOf(b) === dataScope).sort((a, b) => (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0) || (a.sortOrder ?? 0) - (b.sortOrder ?? 0));
   for (const b of boards) {
     const el = document.createElement('div');
     el.className = 'tree-row' + (view.boardId === b.id ? ' active' : '');
@@ -373,9 +453,9 @@ function renderSidebar() {
   const treeHost = $('#folderTree');
   const kidsOf = new Map(), cntOf = new Map();
   let totalCnt = 0;
-  for (const x of state.files) if (!x.trashed) { cntOf.set(x.folderId, (cntOf.get(x.folderId) || 0) + 1); totalCnt++; }
+  for (const x of state.files) if (!x.trashed && scopeOf(x) === dataScope) { cntOf.set(x.folderId, (cntOf.get(x.folderId) || 0) + 1); totalCnt++; }
   for (const f of state.folders) {
-    if (f.id === 'root') continue;
+    if (f.id === 'root' || scopeOf(f) !== dataScope) continue;
     let arr = kidsOf.get(f.parentId);
     if (!arr) { arr = []; kidsOf.set(f.parentId, arr); }
     arr.push(f);
@@ -383,7 +463,7 @@ function renderSidebar() {
   for (const arr of kidsOf.values()) arr.sort(folderSort);
   const showCnt = state.settings.showFolderCounts !== false;
   // 结构签名：结构/计数/展开态变化才重建；仅切换分支选中时热更新 active（避免每次点击全树重建）
-  const treeSig = JSON.stringify([libName(), showCnt,
+  const treeSig = JSON.stringify([scopeRootName(), dataScope, showCnt,
     [...kidsOf.entries()].map(([k, arr]) => [k, arr.map(f => [f.id, f.name, f.pinned ? 1 : 0, f.order, f.icon || '', f.iconColor || '', f.coverFileId || '', isTreeOpen(f.id) ? 1 : 0])]),
     [...cntOf.entries()], isTreeOpen('root')]);
   if (treeHost._sig === treeSig) {
@@ -407,13 +487,13 @@ function renderSidebar() {
           <span class="tree-count">${showCnt ? (cntOf.get(f.id) || 0) : ''}</span>
         </div>` + (kids.length && isTreeOpen(f.id) ? `<div>${buildTree(f.id, depth + 1)}</div>` : '');
   }).join('');
-  // 总文件夹（根节点）：名字 = 库名称，参考原版；默认展开显示库内所有文件夹
+  // 总文件夹（根节点）：本机=库名称（参考原版）；局域网/网盘=范围名（数据命名空间与本机隔离）
   const rootOpen = isTreeOpen('root');
   treeHost.innerHTML = `
     <div class="tree-row ${view.folderId === 'root' ? 'active' : ''}" data-folder="root" style="padding-left:8px">
       <span class="tree-arrow ${rootOpen ? 'open' : ''}" data-arrow="root">${arrowSvg}</span>
       ${folderSvg}
-      <span class="tree-name">${esc(libName())}</span>
+      <span class="tree-name">${esc(scopeRootName())}</span>
       <span class="tree-count">${showCnt ? totalCnt : ''}</span>
     </div>` + (rootOpen ? `<div>${buildTree('root', 1)}</div>` : '');
 }
@@ -425,6 +505,7 @@ function hasActiveFilters() {
     || filters.shape || filters.ratingMin || filters.size || filters.date || filters.duration || filters.dateRange);
 }
 function matchFilters(f) {
+  if (scopeOf(f) !== dataScope) return false;   // 数据范围（命名空间）隔离
   // 匹配模式：any=任意匹配（有交集即可）；all=全部匹配（必须包含所有选中项）；none=排除匹配（选中项都不出现）
   const multi = (selected, owned) => {
     if (!selected.length) return true;
@@ -435,7 +516,8 @@ function matchFilters(f) {
   };
   if (!multi(filters.folders, [f.folderId])) return false;
   if (!multi(filters.tags, f.tags.length ? f.tags : ['__untagged__'])) return false;   // 无标签 = 伪标签 __untagged__
-  if (!multi(filters.types, [f.type])) return false;
+  // 文件类型按「文件格式」（扩展名）区分（原版口径）；保留大类值兼容（旧筛选规则/看板里存的是 image 等大类）
+  if (!multi(filters.types, [(f.ext || '').toLowerCase(), f.type])) return false;
   if (filters.shape) {
     if (!f.width || !f.height) return false;
     const r = f.width / f.height;
@@ -453,14 +535,16 @@ function matchFilters(f) {
     const d = f.duration || 0;
     if (!d || d < lo || (hi && d > hi)) return false;
   }
+  // 日期筛选：按「日期类型」（导入时间/修改时间）口径（原版日期下拉底部可切日期类型）
+  const fTs = filters.dateType === 'mtime' ? (f.mtime || f.importedAt) : f.importedAt;
   if (filters.date) {
     const days = filters.date;
-    if (Date.now() - f.importedAt > days * 864e5) return false;
+    if (Date.now() - fTs > days * 864e5) return false;
   }
   if (filters.dateRange) {
     const [from, to] = filters.dateRange;
-    if (from && f.importedAt < from) return false;
-    if (to && f.importedAt > to) return false;
+    if (from && fTs < from) return false;
+    if (to && fTs > to) return false;
   }
   if (filters.kw) {
     // 优先用后端倒排索引（tantivy 式 BM25）返回的命中集合；接口未就绪时回退本地整词匹配
@@ -551,13 +635,10 @@ function matchBoard(f, b) {
   return true;
 }
 
-function filteredFiles() {
-  let list = state.files.slice();
-  if (view.nav === 'trash') list = list.filter(f => f.trashed);
-  else list = list.filter(f => !f.trashed);
-  // 隐私文件仅在隐私窗口显示；文件夹开启「继承隐藏」后子文件随文件夹一起隐藏（文件夹索引一次建好，热循环不再 O(n²) 查找）
+// 隐私判定工厂：文件自身 hidden 或祖先文件夹「继承隐藏」（filteredFiles 与日期筛选计数共用同一口径）
+function effHiddenFn() {
   const fMap = new Map(state.folders.map(x => [x.id, x]));
-  const effHidden = f => {
+  return f => {
     if (f.hidden) return true;
     let fd = fMap.get(f.folderId), guard = 0;
     while (fd && guard++ < 20) {
@@ -566,6 +647,13 @@ function filteredFiles() {
     }
     return false;
   };
+}
+function filteredFiles() {
+  let list = state.files.filter(f => scopeOf(f) === dataScope);   // 数据范围隔离：本机/局域网/网盘互不可见
+  if (view.nav === 'trash') list = list.filter(f => f.trashed);
+  else list = list.filter(f => !f.trashed);
+  // 隐私文件仅在隐私窗口显示；文件夹开启「继承隐藏」后子文件随文件夹一起隐藏（文件夹索引一次建好，热循环不再 O(n²) 查找）
+  const effHidden = effHiddenFn();
   if (view.nav === 'privacy') list = list.filter(effHidden);
   else list = list.filter(f => !effHidden(f));
 
@@ -573,9 +661,9 @@ function filteredFiles() {
   if (view.nav === 'recent') list = list.filter(f => f.viewedAt && Date.now() - f.viewedAt <= 864e5);   // 最近打开：仅 24 小时内，超时自动不显示
   // ④ 文件夹浏览默认只显示直属文件（不递归聚合）；「浏览时包含子文件夹」开启后恢复穿透（root 总文件夹同样遵守，不再恒聚合全库）。
   // 子文件夹点进去才看到其内容；文件夹级 showSubEntries 可单独覆盖全局设置。
-  // 顶部搜索为全库搜索：有关键词时跳过文件夹层级限制（否则子文件夹里的命中全被过滤，表现为“搜索不管用”）
-  // 标签筛选同口径：选了标签即全库刷选（否则在根/文件夹里点标签只筛直属文件，表现为“刷选文件出不来”）
-  if (view.folderId && !filters.kw && !filters.tags.length) {
+  // 刷选/搜索统一全库口径：有任何激活条件（关键词/标签/类型/日期/大小/时长/形状/评分/文件夹…）即跳过文件夹层级限制——
+  // 否则子文件夹里的命中全被过滤，表现为“搜索不管用 / 刷选出空 / 弹层有数量点出来是空的”
+  if (view.folderId && !hasActiveFilters()) {
     // 文件夹可单独覆盖「显示子文件夹内容」（null 时跟随全局设置）
     const cur = folderById(view.folderId) || {};
     const showSub = (cur.showSubEntries === undefined || cur.showSubEntries === null)
@@ -659,15 +747,16 @@ function filteredFiles() {
   return list;
 }
 
-function cellMetaHtml(f) {
+function cellMetaHtml(f, tmap) {
   const ci = state.settings.cellInfo || {};
   // 各项为独立元素，由 flex gap 8px 分隔（原版 cell-meta-inner）
   const bits = [];
   if (ci.dimensions !== false && f.width) bits.push(`<span>${f.width}x${f.height}</span>`);
-  if (ci.size !== false) bits.push(`<span>${fmtSizeShort(f.size)}</span>`);
+  // 文件大小始终显示（用户需求：文件列表内要显示文件大小，不随「显示文件信息」开关隐藏）
+  bits.push(`<span>${fmtSizeShort(f.size)}</span>`);
   if (f.duration && (f.type === 'video' || f.type === 'audio')) bits.push(`<span>${fmtDur(f.duration)}</span>`);
   if (ci.rating !== false && f.rating) bits.push(`<span class="cell-stars">${'★'.repeat(f.rating)}</span>`);
-  const tags = (f.tags || []).map(t => tagById(t)).filter(Boolean);
+  const tags = (f.tags || []).map(t => (tmap ? tmap.get(t) : tagById(t))).filter(Boolean);
   if (tags.length) bits.push(`<span class="tags">${tags.map(t => `<span class="tag">${esc(t.name)}</span>`).join('')}</span>`);
   return bits.join('');
 }
@@ -729,6 +818,7 @@ function renderListHeader(grid) {
   });
 }
 
+let _renderSeq = 0;   // 分片渲染令牌：视图切换/重渲染后旧批次作废
 function renderContent() {
   const grid = $('#grid');
   grid.innerHTML = '';
@@ -770,7 +860,6 @@ function renderContent() {
     randomSampleIds = null;
   }
   $('#viewCount').textContent = `${currentList.length} 文件`;
-  $('#emptyState').classList.toggle('hidden', currentList.length > 0);
   // 废纸篓视图：恢复全部 / 清空废纸篓（对应原版废纸篓操作）
   const oldTA = $('#trashActions'); if (oldTA) oldTA.remove();
   if (view.nav === 'trash' && currentList.length) {
@@ -790,21 +879,26 @@ function renderContent() {
   updateSelCount();
 
   const ci = state.settings.cellInfo || {};
+  // 热路径 O(1) 标签查表（js-index-maps）：数千格渲染时逐格 find 是 O(格数×标签数)
+  const tagMap = new Map(state.tags.map(t => [t.id, t]));
   // 批量渲染优化：一次性统计各文件夹直属文件数；所有单元格拼成一段 HTML 一次写入（不再逐格 createElement）
   const cntByFolder = new Map();
   for (const x of state.files) if (!x.trashed) cntByFolder.set(x.folderId, (cntByFolder.get(x.folderId) || 0) + 1);
+  // 子文件夹也计入数量：只有子文件夹的文件夹不再显示「0 个文件」（口径=直属文件数+直属子文件夹数）
+  const subCntByFolder = new Map();
+  for (const x of state.folders) if (x.id !== 'root' && !x.trashed) subCntByFolder.set(x.parentId, (subCntByFolder.get(x.parentId) || 0) + 1);
   let cellsHtml = '';
   // 子文件夹条目：父文件夹里能看到子文件夹（参考原版；「置顶文件夹排最前」控制排序）
   const folderCellsHtml = (() => {
     if (view.boardId || view.tagId || ['trash', 'privacy', 'recent', 'random', 'dupes', 'tags', 'inbox'].includes(view.nav) || hasActiveFilters()) return '';
     const parentId = view.folderId || 'root';
     return state.folders
-      .filter(x => x.parentId === parentId && x.id !== 'root')
+      .filter(x => x.parentId === parentId && x.id !== 'root' && scopeOf(x) === dataScope)   // 范围隔离：局域网/网盘文件夹不漏进本机视图
       .sort(folderSort)
       .map(sf => {
-        const cnt = cntByFolder.get(sf.id) || 0;
+        const cnt = (cntByFolder.get(sf.id) || 0) + (subCntByFolder.get(sf.id) || 0);
         const icon = sf.coverFileId
-          ? `<img class="thumb" src="/api/thumb/${sf.coverFileId}" alt="">`
+          ? `<img class="thumb" loading="eager" fetchpriority="high" decoding="async" src="/api/thumb/${sf.coverFileId}" alt="">`
           : `<svg class="cell-folder-icon" viewBox="0 0 76 64" preserveAspectRatio="xMidYMid meet">
                <path d="M6 12a4 4 0 0 1 4-4h17l6 7h33a4 4 0 0 1 4 4v33a4 4 0 0 1-4 4H10a4 4 0 0 1-4-4z" fill="currentColor" opacity=".28"/>
                <path d="M6 22h64v30a4 4 0 0 1-4 4H10a4 4 0 0 1-4-4z" fill="currentColor" opacity=".55"/>
@@ -825,8 +919,13 @@ function renderContent() {
              </div>`) + `</div>`;
       }).join('');
   })();
+  // 空态：列表里还有子文件夹条目就不出「这里还没有文件」提示（子文件夹也算内容）
+  $('#emptyState').classList.toggle('hidden', currentList.length > 0 || !!folderCellsHtml);
   if (state.settings.foldersAlwaysOnTop !== false) cellsHtml += folderCellsHtml;
+  const fileCells = [];
   for (const f of currentList) {
+    // 首屏 120 格图片 eager+高优先级：前 2 屏图插入即下载，不等浏览器懒加载判定
+    const eager = fileCells.length < 120;
     const cellAttrs = `class="cell${sel.has(f.id) ? ' selected' : ''}" data-id="${f.id}" draggable="true"`;
     let cellInner = '';
     const isMedia = f.type === 'image' || f.type === 'video';
@@ -836,13 +935,13 @@ function renderContent() {
     const animBadge = f.type === 'image' && ['gif', 'webp'].includes(animExt)
       ? `<span class="animated-icon">${animExt === 'gif' ? 'GIF' : 'WEBP'}</span>` : '';
     const thumb = hasThumb(f)
-      ? `<img class="thumb ${f.type === 'image' ? 'checker' : ''}" loading="lazy" src="/api/thumb/${f.id}" alt="">`
+      ? `<img class="thumb ${f.type === 'image' ? 'checker' : ''}" loading="${eager ? 'eager' : 'lazy'}"${eager ? ' fetchpriority="high"' : ''} decoding="async" src="/api/thumb/${f.id}" alt="">`
       // 非媒体：大图标（Windows 外壳文件类型图标），不再用「白纸折角+小图标」样式
-      : iconBig(f, 'file-icon-big');
+      : iconBig(f, 'file-icon-big', eager);
     const nameHtml = ci.name !== false ? `<div class="cell-name" title="${esc(f.name)}"><span class="two-lines">${esc(f.name)}</span></div>` : '';
     if (viewMode === 'list') {
       // 列表态：真正的分列 DOM（文件名 / 尺寸 / 大小 / 评分 / 标签 / 日期 / 类型）
-      const tags = (f.tags || []).map(t => tagById(t)).filter(Boolean);
+      const tags = (f.tags || []).map(t => tagMap.get(t)).filter(Boolean);
       cellInner = `
         <div class="col col-thumb">
           <div class="thumb-box">${thumb}${badge}${animBadge}${f.favorite ? '<span class="cell-fav">★</span>' : ''}<button class="cell-more" title="更多操作">⋯</button></div>
@@ -851,7 +950,7 @@ function renderContent() {
           ${nameHtml}
         </div>
         <div class="col col-dim meta">${ci.dimensions !== false && f.width ? `${f.width}x${f.height}` : ''}</div>
-        <div class="col col-size meta">${ci.size !== false ? fmtSizeShort(f.size) : ''}</div>
+        <div class="col col-size meta">${fmtSizeShort(f.size)}</div>
         <div class="col col-rating meta">${ci.rating !== false && f.rating ? `<span class="cell-stars">${'★'.repeat(f.rating)}</span>` : ''}</div>
         <div class="col col-tags meta"><span class="tags">${tags.map(t => `<span class="tag">${esc(t.name)}</span>`).join('')}</span></div>
         <div class="col col-date meta">${fmtDate(f.mtime)}</div>
@@ -861,14 +960,33 @@ function renderContent() {
         <div class="thumb-box">${thumb}${badge}${animBadge}${f.favorite ? '<span class="cell-fav">★</span>' : ''}<button class="cell-more" title="更多操作">⋯</button></div>
         <div class="cell-info">
           ${nameHtml}
-          <div class="cell-meta">${cellMetaHtml(f)}</div>
+          <div class="cell-meta">${cellMetaHtml(f, tagMap)}</div>
         </div>`;
     }
-    cellsHtml += `<div ${cellAttrs}>${cellInner}</div>`;
+    fileCells.push(`<div ${cellAttrs}>${cellInner}</div>`);
   }
-  if (state.settings.foldersAlwaysOnTop === false) cellsHtml += folderCellsHtml;
+  // 分片渲染（显示速度关键）：几千格一次性写 DOM 会卡住首屏；先出前 300 格立即可看可交互，
+  // 其余按帧分批追加（单元格拖拽走 #grid 事件委托，追加不影响交互）
+  const CHUNK = 300;
+  const tail = state.settings.foldersAlwaysOnTop === false ? folderCellsHtml : '';
+  const seq = ++_renderSeq;
+  cellsHtml += fileCells.slice(0, CHUNK).join('') + (fileCells.length <= CHUNK ? tail : '');
   renderListHeader(grid);
   grid.innerHTML = cellsHtml;   // 一次性写入（单元格拖拽走 #grid 事件委托，见 bindEvents）
+  if (fileCells.length > CHUNK) {
+    let idx = CHUNK;
+    const step = () => {
+      if (seq !== _renderSeq) return;   // 视图已切换/重渲染：放弃旧批次
+      const end = Math.min(idx + CHUNK, fileCells.length);
+      let html = fileCells.slice(idx, end).join('');
+      if (end >= fileCells.length) html += tail;   // 置顶关闭时文件夹格在最后
+      grid.insertAdjacentHTML('beforeend', html);
+      idx = end;
+      if (idx < fileCells.length) requestAnimationFrame(step);
+      else paintSelection();   // 分批期间的点选/全选与格子快照对齐一次
+    };
+    requestAnimationFrame(step);
+  }
 }
 
 /* ================= 重复文件（扫描相同内容的文件） ================= */
@@ -935,13 +1053,13 @@ const TAG_COLORS = [
 // 标签列表区（分组 + 空态）：与搜索栏分离，搜索时只重绘这一块
 function tagsListHtml() {
   const kw = tagSearchKw.trim().toLowerCase();
-  const groups = [...state.tagGroups].sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
-  const tagsOf = gid => state.tags.filter(t => (t.groupId || 'tg-none') === gid);
+  const groups = [...state.tagGroups].filter(g => scopeOf(g) === dataScope).sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
+  const tagsOf = gid => state.tags.filter(t => (t.groupId || 'tg-none') === gid && scopeOf(t) === dataScope);
   let out = '', shown = 0;
   // 每个标签的使用数（非回收站文件）；仅在标签页展示，文件信息内不显示
   const useCnt = new Map();
   for (const f of state.files) {
-    if (f.trashed) continue;
+    if (f.trashed || scopeOf(f) !== dataScope) continue;
     for (const t of f.tags || []) useCnt.set(t, (useCnt.get(t) || 0) + 1);
   }
   for (const g of groups) {
@@ -963,7 +1081,7 @@ function tagsListHtml() {
     </div>`;
   }
   if (kw && !shown) out += `<div class="empty-tip"><div class="big">🔍</div><div class="t1">无匹配标签</div><div class="t2">换个关键词试试</div></div>`;
-  if (!state.tags.length && !kw) out += `<div class="empty-tip"><div class="big">🏷</div><div class="t1">还没有标签</div><div class="t2">点上方「新建标签」创建你的第一个自定义标签</div></div>`;
+  if (!state.tags.some(t => scopeOf(t) === dataScope) && !kw) out += `<div class="empty-tip"><div class="big">🏷</div><div class="t1">还没有标签</div><div class="t2">点上方「新建标签」创建你的第一个自定义标签</div></div>`;
   return out;
 }
 function renderTagsList() {
@@ -973,7 +1091,7 @@ function renderTagsList() {
 function renderTagsView(title) {
   $('#viewTitle').textContent = '全部标签';
   currentList = [];
-  $('#viewCount').textContent = `${state.tags.length} 个标签`;
+  $('#viewCount').textContent = `${state.tags.filter(t => scopeOf(t) === dataScope).length} 个标签`;
   $('#emptyState').classList.add('hidden');
   const grid = $('#grid');
   grid.style.display = 'block';
@@ -1538,13 +1656,13 @@ function openInspector(id, forceSheet) {
       </div>
     </div>
 
-    <div class="insp-field foldable${f.note ? ' open' : ''}"><div class="pf-head"><div class="k">描述</div><span class="pf-chev">›</span></div>
+    <div class="insp-field foldable open"><div class="pf-head"><div class="k">描述</div><span class="pf-chev">›</span></div>
       <div class="fold-edit">${f.note
         ? `<textarea class="insp-desc" id="inspNote" ${isRO() ? 'readonly' : ''}>${esc(f.note)}</textarea>`
         : (isRO() ? '<div class="v placeholder">暂无描述</div>' : `<div class="v placeholder" id="inspNoteAdd">添加描述</div>`)}</div>
     </div>
 
-    <div class="insp-field foldable${f.url ? ' open' : ''}"><div class="pf-head"><div class="k">来源</div><span class="pf-chev">›</span></div>
+    <div class="insp-field foldable open"><div class="pf-head"><div class="k">来源</div><span class="pf-chev">›</span></div>
       <div class="fold-edit"><div style="display:flex;align-items:center;gap:6px">
         <input class="insp-inline-input" id="inspUrl" value="${esc(f.url || '')}" placeholder="${isRO() ? '暂无来源' : '添加来源（网址或本地路径）'}" ${isRO() ? 'readonly' : ''}>
         ${f.url ? `<a href="#" id="inspUrlOpen" title="${isLocalPath(f.url) ? '在资源管理器打开' : '打开链接'}" style="color:var(--text3);text-decoration:none">${isLocalPath(f.url) ? '📁' : '↗'}</a>` : ''}
@@ -1567,28 +1685,28 @@ function openInspector(id, forceSheet) {
     </div>
 
     ${(f.type === 'image' || f.type === 'video') ? `
-    <div class="collapsable insp-collapsable collapsed" id="inspExifBox">
+    <div class="collapsable insp-collapsable" id="inspExifBox">
       <div class="header"><div class="title">拍摄参数</div>
         <svg class="chev" viewBox="0 0 24 24"><path d="M9 6l6 6-6 6" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round"/></svg></div>
       <div class="body" id="inspExifBody"><div class="v placeholder">展开后加载…</div></div>
     </div>` : ''}
 
     ${f.type === 'image' ? `
-    <div class="collapsable insp-collapsable collapsed" id="inspHistBox">
+    <div class="collapsable insp-collapsable" id="inspHistBox">
       <div class="header"><div class="title">直方图</div>
         <svg class="chev" viewBox="0 0 24 24"><path d="M9 6l6 6-6 6" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round"/></svg></div>
       <div class="body" id="inspHistBody"><div class="v placeholder">展开后加载…</div></div>
     </div>` : ''}
 
     ${(f.type === 'image' && state.settings.plugins?.geo !== false) ? `
-    <div class="collapsable insp-collapsable collapsed" id="inspGeoBox">
+    <div class="collapsable insp-collapsable" id="inspGeoBox">
       <div class="header"><div class="title">位置</div>
         <svg class="chev" viewBox="0 0 24 24"><path d="M9 6l6 6-6 6" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round"/></svg></div>
       <div class="body" id="inspGeoBody"><div class="v placeholder">展开后加载…</div></div>
     </div>` : ''}
 
     ${(f.type === 'video' || f.type === 'audio') ? `
-    <div class="collapsable insp-collapsable collapsed" id="inspMediaBox">
+    <div class="collapsable insp-collapsable" id="inspMediaBox">
       <div class="header"><div class="title">媒体信息</div>
         <svg class="chev" viewBox="0 0 24 24"><path d="M9 6l6 6-6 6" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round"/></svg></div>
       <div class="body" id="inspMediaBody"><div class="v placeholder">展开后加载…</div></div>
@@ -1699,10 +1817,10 @@ function openInspector(id, forceSheet) {
   };
   body.querySelectorAll('[data-goto-folder]').forEach(el => el.onclick = () => navigate({ folderId: el.dataset.gotoFolder }));
   body.querySelectorAll('.insp-field.foldable > .pf-head').forEach(h => h.onclick = () => h.parentElement.classList.toggle('open'));
-  body.querySelectorAll('.insp-collapsable > .header').forEach(h => h.onclick = () => {
-    h.parentElement.classList.toggle('collapsed');
-    // 拍摄参数：展开时懒加载 EXIF
-    if (h.parentElement.id === 'inspExifBox' && !h.parentElement.classList.contains('collapsed')) {
+  // 懒加载各检查器子项内容（点击展开 / 默认全展开时共用）
+  const inspLazyLoad = (el) => {
+    // 拍摄参数：懒加载 EXIF
+    if (el.id === 'inspExifBox') {
       const box = $('#inspExifBody');
       if (box && box.dataset.loaded !== '1') {
         box.dataset.loaded = '1';
@@ -1740,7 +1858,7 @@ function openInspector(id, forceSheet) {
       }
     }
     // 直方图：展开时懒加载（canvas 本地计算）
-    if (h.parentElement.id === 'inspHistBox' && !h.parentElement.classList.contains('collapsed')) {
+    if (el.id === 'inspHistBox') {
       const box = $('#inspHistBody');
       if (box && box.dataset.loaded !== '1') {
         box.dataset.loaded = '1';
@@ -1748,7 +1866,7 @@ function openInspector(id, forceSheet) {
       }
     }
     // 位置检查器：展开时懒加载（EXIF GPS → 地图）
-    if (h.parentElement.id === 'inspGeoBox' && !h.parentElement.classList.contains('collapsed')) {
+    if (el.id === 'inspGeoBox') {
       const box = $('#inspGeoBody');
       if (box && box.dataset.loaded !== '1') {
         box.dataset.loaded = '1';
@@ -1764,7 +1882,7 @@ function openInspector(id, forceSheet) {
       }
     }
     // 媒体信息：展开时懒加载（ffprobe 解析）
-    if (h.parentElement.id === 'inspMediaBox' && !h.parentElement.classList.contains('collapsed')) {
+    if (el.id === 'inspMediaBox') {
       const box = $('#inspMediaBody');
       if (box && box.dataset.loaded !== '1') {
         box.dataset.loaded = '1';
@@ -1797,7 +1915,13 @@ function openInspector(id, forceSheet) {
         }).catch(() => { box.innerHTML = '<div class="v placeholder">没有媒体信息</div>'; });
       }
     }
+  };
+  body.querySelectorAll('.insp-collapsable > .header').forEach(h => h.onclick = () => {
+    h.parentElement.classList.toggle('collapsed');
+    if (!h.parentElement.classList.contains('collapsed')) inspLazyLoad(h.parentElement);
   });
+  // 默认展开文件信息内所有子项：渲染完成后立即懒加载已展开区的内容
+  body.querySelectorAll('.insp-collapsable:not(.collapsed)').forEach(el => inspLazyLoad(el));
   // 色块点击弹层（对照原版）：搜索相似颜色 + 一键复制多种颜色格式
   body.querySelectorAll('.insp-swatch').forEach(el => el.onclick = e => {
     colorInfoMenu(el.title, e.clientX, e.clientY);
@@ -2041,7 +2165,7 @@ function openInspTagPop(anchor, fileIds) {
       const fl = filesOf();
       if (!fl.every(f => (f.tags || []).includes(existTag.id))) await toggleIt(existTag.id);
     } else {
-      const r = await api('/tags', 'POST', { name: raw, groupId: 'tg-none' });
+      const r = await api('/tags', 'POST', { name: raw, groupId: 'tg-none', scope: dataScope });
       if (r.error) return toast(r.error);
       state.tags.push(r.tag);
       await toggleIt(r.tag.id);
@@ -2230,6 +2354,8 @@ function canPreview(f) {
   if (['ttf', 'otf', 'ttc', 'otc', 'woff', 'woff2', 'eot'].includes(ext)) return false;
   if (['hdr', 'exr', 'radiance'].includes(ext)) return true;
   if (f.type === 'image' || f.type === 'video' || f.type === 'audio' || f.type === 'pdf') return true;
+  // 压缩包：archive-viewer 插件开启时双击进查看器（网页内浏览包内容）
+  if (f.type === 'archive') return (state.settings.plugins || {}).archiveview !== false;
   if (['epub', 'pptx', 'ppt', 'xlsx', 'xls', 'csv', 'tsv', 'mhtml', 'mht', 'docx', 'doc', 'md', 'dxf', 'dwg', 'odt', 'fodt', 'ods', 'odp', 'rtf', 'wps', 'et'].includes(ext)) return true;
   if (MODEL3D_EXTS.includes(ext) || MODEL3D_CONV_EXTS.includes(ext)) return true;
   // 纯文本类（txt/json/xml…）：文本编辑器分支只处理 5MB 以内，更大的 renderPreview 只有占位
@@ -2294,17 +2420,9 @@ function renderPreview() {
   const model3dExts = ['obj', 'stl', 'ply', '3ds', 'gltf', 'glb', 'fbx', 'dae'];
   // Web 端不自带解析器的 3D/参数化格式：走服务端 solidcraft 离线核转 STL/gltf
   const model3dConvExts = ['step', 'stp', 'iges', 'igs', '3mf', 'fcstd', '3dm'];
-  // 浏览器解不动的格式（tif/psd/wma/ts 等）：直接走服务端转码预览
-  const convImg = ['tif', 'tiff', 'psd', 'heic', 'heif', 'raw', 'cr2', 'nef', 'arw', 'dng', 'ai', 'eps', 'sketch', 'fig'];
-  const convAud = ['wma', 'mid', 'midi', 'amr', 'ape', 'wv', 'aiff', 'aif', 'au', 'voc'];
-  const convVid = ['ts', 'm2ts', 'mts', 'mpeg', 'mpg', 'rm', 'rmvb', 'vob', '3gp', '3g2', 'm2v'];
   const prev = `/api/preview/${f.id}`;
-  // 网络「播放原始内容」：开启后视频/音频直接播原始文件（浏览器解不动仍会回退转码预览）
-  const playOrig = !!state.settings.playOriginal && (f.type === 'video' || f.type === 'audio');
-  const mediaSrc = playOrig ? raw
-    : (f.type === 'image' && convImg.includes(ext)) ? prev
-    : (f.type === 'audio' && convAud.includes(ext)) ? prev
-    : (f.type === 'video' && convVid.includes(ext)) ? prev : raw;
+  // 网络「播放原始内容」等媒体地址决策统一走 pvMediaUrl（悬停预取同口径）
+  const mediaSrc = pvMediaUrl(f);
   // 兜底：直接解失败时自动改用转码预览，再失败才认输
   const fallback = `onerror="if(!this.dataset.fb){this.dataset.fb=1;this.src='${prev}'}"`;
   // 图片兜底链：预览失败 → 转码预览 → 缩略图放大到容器尺寸兜底（dataset.fb='2' 时查看器放大显示）
@@ -2320,17 +2438,19 @@ function renderPreview() {
       <button class="btn sm" data-xfm="flip" title="水平翻转">⇋ 翻转</button>
       <button class="btn sm" data-xfm="flop" title="垂直翻转">⇅ 翻转</button>
       <button class="btn sm" data-xfm="crop" title="裁剪（拖框选区后应用）">✂ 裁剪</button>
+      <button class="btn sm" data-xfm="resize" title="调整尺寸">↔ 尺寸</button>
     </div>`;
   if (['hdr', 'exr', 'radiance'].includes(ext)) {
     if (pl.hdri === false) return offMsg();
     stage.classList.add('dark-stage');
     stage.innerHTML = `<div class="hdri-wrap">
-      <img id="pvMedia" class="checker" src="/api/hdri/${f.id}?exposure=1" alt="">
+      <canvas id="hdriCanvas"></canvas>
+      <img id="pvMedia" class="checker hidden" src="/api/hdri/${f.id}?exposure=1" alt="">
       <div class="gif-ctrls">
         <label class="pv-bright">曝光 <input type="range" id="hdriExp" min="10" max="400" value="100"></label>
-        <span class="muted" style="font-size:12px">HDRI 环境贴图 · HDR / EXR / Radiance</span>
+        <span class="muted" style="font-size:12px">HDRI 球形环境预览 · 拖动旋转视角 · 滚轮/双指缩放</span>
       </div></div>`;
-    $('#hdriExp').oninput = e => { $('#pvMedia').src = `/api/hdri/${f.id}?exposure=${(e.target.value / 100).toFixed(2)}&t=${Date.now()}`; };
+    initHdriViewer(f);
     bindRangeFill($('#hdriExp'));
   } else if (f.type === 'image') {
     if (ext === 'gif' && pl.gifplayer !== false) {
@@ -2482,7 +2602,16 @@ function renderPreview() {
     if (acb) acb.onclick = () => api(`/file/${f.id}/audio-cover`, 'POST', {}).then(() => { toast('已把封面设为缩略图'); refresh(); }).catch(e => toast(e.message || '该音频没有内嵌封面'));
   } else if (f.type === 'pdf') {
     if (pl.pdf === false) return offMsg();
-    stage.innerHTML = `<iframe src="${raw}"></iframe>`;
+    if (isMobile()) {
+      // 手机端浏览器大多不能内嵌 PDF（iframe 直链会弹「下载」）：走服务端逐页出图的图片预览
+      stage.classList.add('dark-stage');
+      stage.innerHTML = `<div class="v-unsupported"><div class="big">📕</div>加载 PDF 中…</div>`;
+      renderDocPages(stage, f, () => {
+        stage.innerHTML = `<div class="v-unsupported"><div class="big">📕</div><div>PDF 预览生成失败</div><div style="margin-top:10px"><a href="${raw}" download style="color:inherit">下载 PDF</a></div></div>`;
+      });
+    } else {
+      stage.innerHTML = `<iframe src="${raw}"></iframe>`;
+    }
   } else if (ext === 'epub') {
     if (pl.epub === false) return offMsg();
     stage.classList.add('dark-stage');
@@ -2560,27 +2689,11 @@ function renderPreview() {
     renderDocPages(stage, f, null);
   } else if (model3dExts.includes(ext) || model3dConvExts.includes(ext)) {
     if (pl.model3d === false) return offMsg();
-    const needConv = model3dConvExts.includes(ext);
+    // 原版 3d-viewer 插件（Online 3D Viewer）iframe：WebGL 实体渲染 + 边线/环境反射；
+    // step/stp/iges/igs/brep/3mf/fcstd 由 occt-import-js 内核前端解析，3dm 走 rhino3dm，无需服务端转换
+    // URL 尾段带 <id>.<ext> 仅为查看器识别文件格式（服务端忽略尾段按 id 出文件）
     stage.classList.add('dark-stage');
-    stage.innerHTML = `<div class="model3d-wrap"><canvas id="m3dCanvas" data-fid="${f.id}"></canvas><div class="m3d-tip">${needConv ? '正在转换 3D 模型…' : '拖动旋转 · 滚轮缩放'}</div></div>`;
-    if (needConv) {
-      // step/stp/iges/igs/3mf：服务端 solidcraft 离线核转 STL/gltf，再进同一个 3D 查看器
-      api(`/model3d/convert?id=${f.id}`).then(r => {
-        const cv = $('#m3dCanvas');
-        if (!cv || cv.dataset.fid !== f.id) return;   // 已切换到别的文件，丢弃过期转换结果
-        const tip = cv.parentElement && cv.parentElement.querySelector('.m3d-tip');
-        if (r && r.ok && r.url) {
-          if (tip) tip.textContent = '拖动旋转 · 滚轮缩放';
-          initModel3D(r.url, r.format === 'gltf' ? 'gltf' : 'stl');
-        } else if (tip) tip.textContent = '3D 转换失败：' + ((r && r.error) || 'solidcraft 不可用');
-      }).catch(() => {
-        const cv = $('#m3dCanvas');
-        const tip = cv && cv.parentElement && cv.parentElement.querySelector('.m3d-tip');
-        if (tip) tip.textContent = '3D 转换失败';
-      });
-    } else {
-      initModel3D(raw, ext);
-    }
+    stage.innerHTML = `<iframe id="m3dFrame" class="m3d-frame" allow="fullscreen" src="/3d-viewer/index.html#model=/api/raw/${f.id}/${f.id}.${esc(ext)}"></iframe>`;
   } else if (ext === 'md' && pl.mdeditor !== false) {
     // Markdown 编辑器插件：编辑 + 预览 + 保存
     stage.classList.add('dark-stage');
@@ -2638,6 +2751,11 @@ function renderPreview() {
       pvImg.dataset.fb = 1;
       stage.innerHTML = `<div class="v-unsupported"><div class="insp-page-wrap">${iconBig(f, 'insp-icon-big')}</div><div style="margin-top:2px">${ext.toUpperCase()} 文件</div><div style="margin-top:10px">图纸出图失败，右键选择「系统打开」查看</div></div>`;
     });
+  } else if (f.type === 'archive') {
+    // 压缩包查看插件：网页内浏览 zip/7z/rar/tar/gz… 目录与文件（服务端 7z 流式读取，不落盘解压）
+    if (pl.archiveview === false) return offMsg();
+    stage.classList.add('dark-stage');
+    renderArchiveBrowser(stage, f);
   } else {
     // 不支持在线预览的格式：只显示占位，绝不自动唤起本地软件（左右切换/浏览翻到这类文件时不打扰）；
     // 需要打开时用下方按钮或右键「系统打开」显式触发
@@ -2647,6 +2765,161 @@ function renderPreview() {
     const b = $('#pvOpenLocal');
     if (b) b.onclick = () => openFileExternal(f);
   }
+}
+
+/* ---- 压缩包查看（archive-viewer 插件）：网页内浏览压缩包目录树/文件列表/子文件预览下载 ---- */
+// 服务端 7z 流式读取（/api/archive/list|entry）：查看/预览/下载全程不解压到任何磁盘；
+// 「解压到…」是用户显式动作，可指定任意绝对路径（含 \\\\其它电脑\\共享\\目录 这类 UNC），服务端直接写目标目录
+function renderArchiveBrowser(stage, f) {
+  stage.innerHTML = `<div class="arc-wrap">
+    <div class="arc-bar">
+      <button class="btn sm primary" id="arcExtract">解压到…</button>
+      <button class="btn sm" id="arcDl">下载原包</button>
+      <span class="muted" id="arcStat" style="font-size:12px">正在读取压缩包目录…</span>
+    </div>
+    <div class="arc-main">
+      <div class="arc-tree" id="arcTree"></div>
+      <div class="arc-listwrap">
+        <div class="arc-crumb" id="arcCrumb"></div>
+        <div class="arc-list" id="arcList"></div>
+      </div>
+      <div class="arc-prev" id="arcPrev"><div class="muted" style="padding:14px">点击文件可在此预览（不落盘，直接从包内流式读取）</div></div>
+    </div>
+  </div>`;
+  const st = { entries: [], dir: '', sel: new Set(), cur: null };
+  const apiOf = (sub, q) => `/api/archive/${sub}/${f.id}${q || ''}`;
+  const parentOf = n => { const i = n.lastIndexOf('/'); return i < 0 ? '' : n.slice(0, i); };
+  const baseOf = n => { const i = n.lastIndexOf('/'); return i < 0 ? n : n.slice(i + 1); };
+  // 目录全集：显式目录条目 + 由文件路径推导出的父目录（zip 常不带目录条目）
+  const dirSet = () => {
+    const s = new Set();
+    for (const e of st.entries) {
+      let p = e.isDir ? e.name.replace(/\/$/, '') : parentOf(e.name);
+      while (p) { s.add(p); p = parentOf(p); }
+    }
+    return s;
+  };
+  const fmtMtime = m => (m || '').slice(0, 19).replace('T', ' ') || '-';
+
+  function renderTree() {
+    const dirs = [...dirSet()].sort();
+    const depth = d => (d.match(/\//g) || []).length;
+    $('#arcTree').innerHTML = `<div class="arc-dir${st.dir === '' ? ' on' : ''}" data-d="">📦 包内目录</div>` +
+      dirs.map(d => `<div class="arc-dir" data-d="${esc(d)}" style="padding-left:${10 + depth(d) * 14}px">📁 ${esc(baseOf(d))}</div>`).join('');
+    $('#arcTree').querySelectorAll('.arc-dir').forEach(el => {
+      el.onclick = () => { st.dir = el.dataset.d; st.sel.clear(); renderTree(); renderList(); };
+    });
+  }
+  function childrenOf(dir) {
+    const dirs = dirSet();
+    const subs = [...dirs].filter(d => parentOf(d) === dir);
+    const files = st.entries.filter(e => !e.isDir && parentOf(e.name) === dir);
+    return [
+      ...subs.sort().map(d => ({ name: d, isDir: true, size: 0, mtime: '' })),
+      ...files.sort((a, b) => a.name.localeCompare(b.name))
+    ];
+  }
+  function renderList() {
+    const items = childrenOf(st.dir);
+    // 面包屑：包名 / 路径段逐级可点
+    const segs = st.dir ? st.dir.split('/') : [];
+    let acc = '';
+    $('#arcCrumb').innerHTML = `<span class="arc-crumb-i" data-d="">${esc(f.name)}</span>` +
+      segs.map(s => { acc = acc ? acc + '/' + s : s; return ` <span class="muted">/</span> <span class="arc-crumb-i" data-d="${esc(acc)}">${esc(s)}</span>`; }).join('');
+    $('#arcCrumb').querySelectorAll('.arc-crumb-i').forEach(el => {
+      el.onclick = () => { st.dir = el.dataset.d; st.sel.clear(); renderTree(); renderList(); };
+    });
+    if (!items.length) {
+      $('#arcList').innerHTML = '<div class="muted" style="padding:14px">（空文件夹）</div>';
+      return;
+    }
+    $('#arcList').innerHTML = `<div class="arc-row arc-head"><span>名称</span><span>大小</span><span>修改时间</span></div>` +
+      items.map(e => {
+        const full = e.isDir ? e.name : e.name;
+        return `<div class="arc-row${st.sel.has(full) ? ' on' : ''}" data-n="${esc(full)}" data-dir="${e.isDir ? 1 : 0}">
+          <span class="arc-n">${e.isDir ? '📁' : '📄'} ${esc(baseOf(e.name))}${e.encrypted ? ' 🔒' : ''}</span>
+          <span class="arc-s">${e.isDir ? '-' : fmtSize(e.size)}</span>
+          <span class="arc-t">${fmtMtime(e.mtime)}</span>
+        </div>`;
+      }).join('');
+    $('#arcList').querySelectorAll('.arc-row[data-n]').forEach(el => {
+      const n = el.dataset.n;
+      el.onclick = () => {
+        if (el.dataset.dir === '1') { st.dir = n; st.sel.clear(); renderTree(); renderList(); return; }
+        st.sel.clear(); st.sel.add(n); st.cur = n;
+        $('#arcList').querySelectorAll('.arc-row').forEach(x => x.classList.toggle('on', x.dataset.n === n));
+        renderPrev(n);
+      };
+    });
+  }
+  function renderPrev(n) {
+    const box = $('#arcPrev');
+    const ext = (n.split('.').pop() || '').toLowerCase();
+    const url = apiOf('entry', `?e=${encodeURIComponent(n)}`);
+    const dl = `${url}&dl=1`;
+    const bar = `<div class="arc-prev-bar"><span class="arc-prev-name">${esc(baseOf(n))}</span>
+      <a class="btn sm" href="${dl}">⬇ 下载此文件</a></div>`;
+    if (['jpg', 'jpeg', 'png', 'gif', 'webp', 'bmp', 'svg', 'ico', 'avif'].includes(ext)) {
+      box.innerHTML = `${bar}<img class="arc-prev-img" src="${url}" alt="">`;
+    } else if (['mp4', 'webm', 'mov', 'm4v'].includes(ext)) {
+      box.innerHTML = `${bar}<video class="arc-prev-img" src="${url}" controls></video>`;
+    } else if (['mp3', 'wav', 'flac', 'aac', 'ogg', 'm4a'].includes(ext)) {
+      box.innerHTML = `${bar}<audio src="${url}" controls style="width:100%"></audio>`;
+    } else if (ext === 'pdf') {
+      box.innerHTML = `${bar}<iframe class="arc-prev-img" src="${url}"></iframe>`;
+    } else if (['txt', 'md', 'json', 'xml', 'csv', 'log', 'js', 'css', 'html', 'ini', 'yaml', 'yml', 'ts', 'py', 'sh', 'bat'].includes(ext)) {
+      box.innerHTML = `${bar}<pre class="arc-prev-text">加载中…</pre>`;
+      fetch(url).then(r => r.text()).then(t => {
+        const el = box.querySelector('.arc-prev-text');
+        if (el) el.textContent = t.length > 200000 ? t.slice(0, 200000) + '\n…（仅显示前 200KB）' : t;
+      }).catch(e => { const el = box.querySelector('.arc-prev-text'); if (el) el.textContent = '预览失败：' + e.message; });
+    } else {
+      box.innerHTML = `${bar}<div class="muted" style="padding:14px">${esc(ext.toUpperCase())} 文件不支持在线预览，可下载后查看</div>`;
+    }
+  }
+  async function load() {
+    const r = await fetch(apiOf('list')).then(x => x.json()).catch(e => ({ error: e.message }));
+    if (!r || !r.ok) {
+      $('#arcStat').textContent = (r && r.error) || '读取失败';
+      $('#arcTree').innerHTML = ''; $('#arcList').innerHTML = '';
+      return;
+    }
+    st.entries = r.entries || [];
+    const nFiles = st.entries.filter(e => !e.isDir).length;
+    const total = st.entries.filter(e => !e.isDir).reduce((a, b) => a + (b.size || 0), 0);
+    $('#arcStat').textContent = `${nFiles} 个文件 · ${fmtSize(total)}${r.tarBundle ? ' · tar.gz 双层包已穿透' : ''}`;
+    renderTree(); renderList();
+  }
+  $('#arcDl').onclick = () => { location.href = `/api/raw/${f.id}`; };
+  $('#arcExtract').onclick = () => openArchiveExtractDialog(f, () => [...st.sel]);
+  load();
+}
+// 解压到指定路径（服务器端直接写目标目录；支持本机盘符路径与 \\\\电脑\\共享 UNC 路径）
+function openArchiveExtractDialog(f, getSel) {
+  const sel = (getSel && getSel()) || [];
+  modal('解压到…', `
+    <p>把 <b>${esc(f.name)}</b> ${sel.length ? `中所选的 ${sel.length} 个条目` : '的全部内容'}解压到指定文件夹：</p>
+    <div class="opt"><span style="width:80px">目标路径</span>
+      <input type="text" id="axDest" style="flex:1" placeholder="例如 D:\\解压输出 或 \\\\192.168.1.10\\share\\out"></div>
+    <div class="muted" style="font-size:12px">路径指服务器上的绝对路径（可填其它电脑的 UNC 共享目录，需服务器可写）；查看/预览过程从不落盘解压，仅此处显式解压。</div>
+  `, [
+    { label: '取消', kind: 'ghost' },
+    { label: '浏览…', kind: '', onClick: async () => {
+      const p = await pickSystemFolder('选择解压目标文件夹');
+      if (p && p !== 'fallback') { const i = $('#axDest'); if (i) i.value = p; }
+      else if (p === 'fallback') openDirPicker($('#axDest') ? $('#axDest').value : '', v => { const i = $('#axDest'); if (i) i.value = v; });
+      return true;
+    } },
+    { label: '开始解压', kind: 'primary', onClick: async () => {
+      const dest = ($('#axDest').value || '').trim();
+      if (!dest) { toast('请输入目标路径'); return true; }
+      toast('正在解压…');
+      const r = await api('/archive/extract', 'POST', { id: f.id, dest, entries: sel });
+      if (r && r.ok) toast('已解压到 ' + r.dest);
+      else toast((r && r.error) || '解压失败');
+    } }
+  ]);
+  setTimeout(() => { const i = $('#axDest'); if (i) i.focus(); }, 50);
 }
 
 /* ---- GIF播放器（播放/暂停/速度） ---- */
@@ -2775,6 +3048,7 @@ function bindImgTools(f) {
     if (!b) return;
     const op = b.dataset.xfm;
     if (op === 'crop') return startImgCrop(f);
+    if (op === 'resize') return openImgResizeDialog(f);
     const patch = op === 'rotL' ? { rotate: -90 } : op === 'rotR' ? { rotate: 90 }
       : op === 'flip' ? { flip: true } : { flop: true };
     api(`/file/${f.id}/transform`, 'POST', patch).then(() => {
@@ -2784,6 +3058,160 @@ function bindImgTools(f) {
       refresh();
     }).catch(e => toast(e.message || '处理失败'));
   };
+}
+
+/* ---- 图片调整尺寸（image-editor 对齐原版「调整尺寸」）：对话框输入宽高，锁定比例联动换算 ---- */
+function openImgResizeDialog(f) {
+  const w0 = f.width || 0, h0 = f.height || 0;
+  if (!w0 || !h0) return toast('无法获取图片尺寸');
+  modal('调整尺寸', `
+    <p>当前尺寸：<b>${w0} × ${h0}</b> px</p>
+    <div class="opt"><span style="width:80px">新宽度</span><input type="number" id="rsW" value="${w0}" min="1" style="width:110px"> px</div>
+    <div class="opt"><span style="width:80px">新高度</span><input type="number" id="rsH" value="${h0}" min="1" style="width:110px"> px</div>
+    <div class="opt"><span style="width:80px"></span><label><input type="checkbox" id="rsLock" checked> 锁定宽高比例</label></div>
+    <div class="muted" style="font-size:12px">调整后覆盖原文件并重建缩略图。</div>
+  `, [
+    { label: '取消', kind: 'ghost' },
+    { label: '应用', kind: 'primary', onClick: () => {
+      const w = +$('#rsW').value, h = +$('#rsH').value;
+      if (!(w > 0) || !(h > 0)) return toast('请输入有效的宽高');
+      api(`/file/${f.id}/transform`, 'POST', { resize: { width: w, height: h } }).then(() => {
+        toast('已应用');
+        const img = $('#pvMedia');
+        if (img) img.src = `/api/preview/${f.id}?t=${Date.now()}`;
+        refresh();
+      }).catch(e => toast(e.message || '处理失败'));
+    } }
+  ]);
+  setTimeout(() => {
+    const wI = $('#rsW'), hI = $('#rsH'), lock = $('#rsLock');
+    if (!wI || !hI || !lock) return;
+    wI.oninput = () => { if (lock.checked && +wI.value > 0) hI.value = Math.max(1, Math.round(+wI.value * h0 / w0)); };
+    hI.oninput = () => { if (lock.checked && +hI.value > 0) wI.value = Math.max(1, Math.round(+hI.value * w0 / h0)); };
+  }, 30);
+}
+
+/* ---- HDRI 球形环境预览（hdri-viewer 对齐原版）：WebGL 全景球（射线→equirect 采样），
+   拖动旋转视角、滚轮/双指捏合缩放 FOV；WebGL 不可用时回退平面图 ---- */
+function initHdriViewer(f) {
+  const cv = $('#hdriCanvas'), img = $('#pvMedia'), exp = $('#hdriExp');
+  const gl = cv && cv.getContext('webgl', { antialias: false });
+  const fallback = () => {
+    if (cv) cv.classList.add('hidden');
+    if (img) img.classList.remove('hidden');
+    if (exp && img) exp.oninput = e => { img.src = `/api/hdri/${f.id}?exposure=${(e.target.value / 100).toFixed(2)}&t=${Date.now()}`; };
+  };
+  if (!gl) return fallback();
+  const VS = 'attribute vec2 aPos; varying vec2 vUv; void main(){ vUv = aPos * 0.5 + 0.5; gl_Position = vec4(aPos, 0.0, 1.0); }';
+  const FS = `precision highp float; varying vec2 vUv; uniform sampler2D tex;
+    uniform float yaw, pitch, fov, aspect;
+    void main(){
+      vec2 ndc = vUv * 2.0 - 1.0; ndc.x *= aspect;
+      float tf = tan(fov * 0.5);
+      vec3 ray = normalize(vec3(ndc.x * tf, ndc.y * tf, -1.0));
+      float cp = cos(pitch), sp = sin(pitch);
+      ray = vec3(ray.x, ray.y * cp - ray.z * sp, ray.y * sp + ray.z * cp);
+      float cy = cos(yaw), sy = sin(yaw);
+      ray = vec3(ray.x * cy + ray.z * sy, ray.y, -ray.x * sy + ray.z * cy);
+      float u = atan(ray.x, ray.z) / 6.2831853 + 0.5;
+      float v = 1.0 - acos(clamp(ray.y, -1.0, 1.0)) / 3.14159265;
+      gl_FragColor = texture2D(tex, vec2(u, v));
+    }`;
+  let prog;
+  try {
+    const sh = (type, src) => {
+      const s = gl.createShader(type);
+      gl.shaderSource(s, src); gl.compileShader(s);
+      if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s) || 'shader compile');
+      return s;
+    };
+    prog = gl.createProgram();
+    gl.attachShader(prog, sh(gl.VERTEX_SHADER, VS));
+    gl.attachShader(prog, sh(gl.FRAGMENT_SHADER, FS));
+    gl.linkProgram(prog);
+    if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) throw new Error('program link');
+  } catch { return fallback(); }
+  gl.useProgram(prog);
+  const buf = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+  const loc = gl.getAttribLocation(prog, 'aPos');
+  gl.enableVertexAttribArray(loc);
+  gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
+  const uYaw = gl.getUniformLocation(prog, 'yaw'), uPitch = gl.getUniformLocation(prog, 'pitch');
+  const uFov = gl.getUniformLocation(prog, 'fov'), uAspect = gl.getUniformLocation(prog, 'aspect');
+  const tex = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, tex);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([40, 40, 48, 255]));
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.REPEAT);        // 经度方向环绕，接缝无缝
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);  // 纬度方向钳制，避免天顶/地底撕裂
+
+  let yaw = 0.6, pitch = 0, fov = 1.25, loadTimer = null;
+  const loadTex = () => {
+    const im = new Image();
+    im.onload = () => {
+      gl.bindTexture(gl.TEXTURE_2D, tex);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, im);
+      draw();
+    };
+    im.src = `/api/hdri/${f.id}?exposure=${(exp ? exp.value / 100 : 1).toFixed(2)}&t=${Date.now()}`;
+  };
+  const draw = () => {
+    const dpr = window.devicePixelRatio || 1;
+    const w = Math.round(cv.clientWidth * dpr), h = Math.round(cv.clientHeight * dpr);
+    if (cv.width !== w || cv.height !== h) { cv.width = w; cv.height = h; }
+    gl.viewport(0, 0, w, h);
+    gl.uniform1f(uYaw, yaw); gl.uniform1f(uPitch, pitch);
+    gl.uniform1f(uFov, fov); gl.uniform1f(uAspect, w / Math.max(1, h));
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+  };
+  // 拖动旋转（Pointer Events 统一鼠标/触摸单指）
+  let drag = null;
+  cv.addEventListener('pointerdown', e => {
+    if (e.pointerType === 'touch' && e.isPrimary === false) return;   // 第二指交给捏合
+    drag = { x: e.clientX, y: e.clientY };
+    try { cv.setPointerCapture(e.pointerId); } catch {}
+  });
+  cv.addEventListener('pointermove', e => {
+    if (!drag) return;
+    yaw += (e.clientX - drag.x) * 0.005;
+    pitch = Math.max(-1.55, Math.min(1.55, pitch + (e.clientY - drag.y) * 0.005));
+    drag = { x: e.clientX, y: e.clientY };
+    draw();
+  });
+  const endDrag = () => { drag = null; };
+  cv.addEventListener('pointerup', endDrag);
+  cv.addEventListener('pointercancel', endDrag);
+  cv.addEventListener('wheel', e => {
+    e.preventDefault();
+    fov = Math.max(0.35, Math.min(2.4, fov * (e.deltaY > 0 ? 1.08 : 0.92)));
+    draw();
+  }, { passive: false });
+  // 双指捏合缩放
+  let pinch = null;
+  cv.addEventListener('touchstart', e => {
+    e.preventDefault();
+    if (e.touches.length === 2) {
+      drag = null;
+      pinch = Math.hypot(e.touches[0].clientX - e.touches[1].clientX, e.touches[0].clientY - e.touches[1].clientY);
+    }
+  }, { passive: false });
+  cv.addEventListener('touchmove', e => {
+    e.preventDefault();
+    if (e.touches.length === 2 && pinch) {
+      const d = Math.hypot(e.touches[0].clientX - e.touches[1].clientX, e.touches[0].clientY - e.touches[1].clientY);
+      fov = Math.max(0.35, Math.min(2.4, fov * (pinch / d)));
+      pinch = d;
+      draw();
+    }
+  }, { passive: false });
+  cv.addEventListener('touchend', e => { if (e.touches.length < 2) pinch = null; });
+  window.addEventListener('resize', draw);
+  if (exp) exp.oninput = () => { clearTimeout(loadTimer); loadTimer = setTimeout(loadTex, 180); };
+  loadTex();
+  draw();
 }
 
 /* ---- 图片裁剪：查看器内拖框选区 → 服务端 sharp extract 应用到原文件（重建缩略图/预览） ---- */
@@ -2930,19 +3358,28 @@ async function initModel3D(raw, ext) {
       let y1 = y * cosX - z1 * sinX, z2 = y * sinX + z1 * cosX;
       return [w / 2 + x1 * s, h / 2 - y1 * s, z2];
     }));
-    const order = proj.map((t, i) => [i, (t[0][2] + t[1][2] + t[2][2]) / 3]).sort((a, b) => a[1] - b[1]);
+    // 画家算法：屏幕 y 翻转使手性反转，深度排序取降序（远面先画、近面后画）——升序会远盖近，
+    // 内腔透出来整个模型像玻璃（"透明"的根因）；填充必须不透明，才与原版实体观感一致
+    const order = proj.map((t, i) => [i, (t[0][2] + t[1][2] + t[2][2]) / 3]).sort((a, b) => b[1] - a[1]);
     for (const [i] of order) {
       const t = proj[i];
-      const light = Math.max(0.18, Math.min(1, 0.55 + t[0][2] * 0.45));
-      const g = Math.round(130 + 90 * light), b = Math.round(150 + 90 * light);
-      ctx.fillStyle = `rgba(${Math.round(110 + 80 * light)},${g},${b},0.92)`;
+      // 平面着色：用模型空间面法线对固定光源的双向漫反射（绕向不一也稳定），做出实体体积感
+      const [pa, pb, pc] = pts[i];
+      const ux = pb[0] - pa[0], uy = pb[1] - pa[1], uz = pb[2] - pa[2];
+      const vx = pc[0] - pa[0], vy = pc[1] - pa[1], vz = pc[2] - pa[2];
+      let nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx;
+      const nl = Math.hypot(nx, ny, nz) || 1;
+      const diff = Math.abs((nx * 0.35 + ny * 0.55 + nz * 0.76) / nl);
+      const light = 0.3 + 0.7 * diff;
+      const g = Math.round(140 + 85 * light), b = Math.round(150 + 85 * light);
+      ctx.fillStyle = `rgb(${Math.round(125 + 85 * light)},${g},${b})`;
       ctx.beginPath();
       ctx.moveTo(t[0][0], t[0][1]);
       ctx.lineTo(t[1][0], t[1][1]);
       ctx.lineTo(t[2][0], t[2][1]);
       ctx.closePath();
       ctx.fill();
-      ctx.strokeStyle = 'rgba(255,255,255,0.08)';
+      ctx.strokeStyle = 'rgba(255,255,255,0.05)';
       ctx.stroke();
     }
   };
@@ -2961,6 +3398,39 @@ async function initModel3D(raw, ext) {
     zoom = Math.max(0.3, Math.min(4, zoom * (e.deltaY > 0 ? 0.9 : 1.1)));
     draw();
   };
+  // 触屏手势（手机/平板只支持手势）：单指拖动=旋转，双指捏合=缩放；阻止页面滚动与浏览器手势缩放
+  let pinch = null;
+  canvas.addEventListener('touchstart', e => {
+    e.preventDefault();
+    if (e.touches.length === 1) {
+      drag = [e.touches[0].clientX, e.touches[0].clientY];
+      pinch = null;
+    } else if (e.touches.length === 2) {
+      drag = null;
+      const [a, b] = e.touches;
+      pinch = Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY);
+    }
+  }, { passive: false });
+  canvas.addEventListener('touchmove', e => {
+    e.preventDefault();
+    if (e.touches.length === 1 && drag) {
+      rotY += (e.touches[0].clientX - drag[0]) * 0.008;
+      rotX += (e.touches[0].clientY - drag[1]) * 0.008;
+      drag = [e.touches[0].clientX, e.touches[0].clientY];
+      draw();
+    } else if (e.touches.length === 2 && pinch) {
+      const [a, b] = e.touches;
+      const d = Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY);
+      zoom = Math.max(0.3, Math.min(4, zoom * (d / pinch)));
+      pinch = d;
+      draw();
+    }
+  }, { passive: false });
+  canvas.addEventListener('touchend', e => {
+    e.preventDefault();
+    if (e.touches.length === 0) { drag = null; pinch = null; }
+    else if (e.touches.length === 1) { drag = [e.touches[0].clientX, e.touches[0].clientY]; pinch = null; }
+  }, { passive: false });
 }
 function parseOBJ(text) {
   const vs = [], fs = [], tris = [];
@@ -3227,6 +3697,9 @@ function stopPvMedia() {
 function closePreview(skipUrl) {
   const wasOpen = !$('#viewerMask').classList.contains('hidden');
   stopPvMedia();                       // 关闭即彻底停止媒体，杜绝后台继续播放
+  // 自动解锁：关闭预览后释放服务端对该文件的残留句柄（如后台 ffmpeg 转码），防止文件被占用无法移动/改名
+  const pvFile = currentList[pvIndex];
+  if (pvFile && pvFile.id) api(`/file/${pvFile.id}/auto-unlock`, 'POST').catch(() => {});
   $('#viewerMask').classList.add('hidden');
   clearInterval(slideshowTimer);
   slideshowTimer = null;
@@ -3657,6 +4130,7 @@ function openSettings(tab = 'general') {
     filecache: '<svg class="pi-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><path d="M3.5 7a2 2 0 0 1 2-2h4l2 2.5h7a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z"/></svg>',
     shortcuts: '<svg class="pi-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><rect x="3" y="6.5" width="18" height="11" rx="2"/><path d="M7 10h.01M11 10h.01M15 10h.01M8 13.8h8" stroke-linecap="round"/></svg>',
     network: '<svg class="pi-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="8.5"/><path d="M3.5 12h17M12 3.5c2.5 2.6 2.5 14.4 0 17M12 3.5c-2.5 2.6-2.5 14.4 0 17"/></svg>',
+    sync: '<svg class="pi-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20 12a8 8 0 0 1-13.6 5.7M4 12a8 8 0 0 1 13.6-5.7"/><path d="M17.5 3.5v3.2h-3.2M6.5 20.5v-3.2h3.2"/></svg>',
     mcp: '<svg class="pi-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 8l-4 4 4 4M15 8l4 4-4 4"/></svg>',
     plugins: '<svg class="pi-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><rect x="4" y="4" width="7" height="7" rx="1.5"/><rect x="13" y="4" width="7" height="7" rx="1.5"/><rect x="4" y="13" width="7" height="7" rx="1.5"/><rect x="13" y="13" width="7" height="7" rx="1.5"/></svg>',
     ai: '<svg class="pi-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><path d="M12 3l2 5.2 5.2 2-5.2 2-2 5.2-2-5.2-5.2-2 5.2-2z"/><path d="M18.5 15.5l.9 2.1 2.1.9-2.1.9-.9 2.1-.9-2.1-2.1-.9 2.1-.9z"/></svg>',
@@ -3682,6 +4156,7 @@ function openSettings(tab = 'general') {
         ${navItem('shortcuts', '快捷键')}
         ${isRO() ? '' : `
         ${navItem('network', '网络')}
+        ${navItem('sync', '同步')}
         ${navItem('mcp', '开发者')}
         ${navItem('plugins', '插件')}
         ${navItem('ai', '智能', '<span class="pi-ai">AI</span>')}`}
@@ -3759,7 +4234,6 @@ function openSettings(tab = 'general') {
             <div class="g-title">缩略图信息</div>
             <div class="item"><div class="value">
               <label class="ck-row"><input type="checkbox" id="ciName" ${s.cellInfo.name !== false ? 'checked' : ''}> 名称</label>
-              <label class="ck-row" style="margin-left:16px"><input type="checkbox" id="ciSize" ${s.cellInfo.size !== false ? 'checked' : ''}> 大小</label>
               <label class="ck-row" style="margin-left:16px"><input type="checkbox" id="ciDim" ${s.cellInfo.dimensions !== false ? 'checked' : ''}> 尺寸</label>
               <label class="ck-row" style="margin-left:16px"><input type="checkbox" id="ciRating" ${s.cellInfo.rating !== false ? 'checked' : ''}> 评分</label>
             </div></div>
@@ -3794,6 +4268,46 @@ function openSettings(tab = 'general') {
               </div></div>
             </div>
             <!-- N4（用户已定夺）：原版网络页只有「网络代理」+服务器/端口，整块移除「局域网访问」设置 UI；底层 lan* 默认行为保持不变 -->
+          </div></div>
+        </div>
+
+        <!-- 同步：网盘连接（阿里云盘/蓝奏云盘/百度云盘，参考 CloudDrive）+ 局域网同步（接口留口） -->
+        <div id="prefSync" class="pref-pane hidden">
+          <div class="pref-head"><div class="pref-title">同步</div></div>
+          <div class="pref-body"><div class="form">
+            <div class="g-title">网盘连接</div>
+            <div class="extra" style="margin-left:0">连接阿里云盘 / 蓝奏云盘 / 百度云盘（参考 CloudDrive 多网盘聚合项目）。同步接口已预留，具体实现待开发。</div>
+            <div class="item"><div class="label">网盘类型</div><div class="value" style="flex-wrap:wrap;gap:8px">
+              <select id="cdType" class="pf-select sm">
+                <option value="aliyun">阿里云盘</option>
+                <option value="lanzou">蓝奏云盘</option>
+                <option value="baidu">百度云盘</option>
+              </select>
+              <input type="text" id="cdName" placeholder="连接名称（可选）">
+              <button class="btn sm" id="cdAdd">添加连接</button>
+            </div></div>
+            <div id="cdList"></div>
+            <div class="item"><div class="value">
+              <label class="ck-row"><input type="checkbox" id="cdAuto"> 自动同步网盘索引</label>
+            </div></div>
+            <div class="item"><div class="label">网盘同步间隔</div><div class="value">
+              <div class="num-suffix"><input type="number" id="cdInterval" min="1" max="1440" step="1" value="30"><span class="unit">分钟</span></div>
+            </div></div>
+            <hr>
+            <div class="g-title">局域网同步</div>
+            <div class="extra" style="margin-left:0">自动同步局域网内文件夹的索引数据（登记为网络链接，不复制文件）。</div>
+            <div class="item"><div class="label">网络文件夹</div><div class="value" style="width:100%;max-width:448px;display:flex;gap:8px">
+              <input type="text" id="lrPath" placeholder="\\\\server\\share\\folder" style="flex:1">
+              <button class="btn sm" id="lrAdd">添加</button>
+            </div></div>
+            <div id="lrList"></div>
+            <div class="item"><div class="value">
+              <label class="ck-row"><input type="checkbox" id="lrAuto"> 自动同步局域网文件夹索引</label>
+            </div></div>
+            <div class="item"><div class="label">自动同步间隔</div><div class="value">
+              <div class="num-suffix"><input type="number" id="lrInterval" min="1" max="1440" step="1" value="10"><span class="unit">分钟</span></div>
+            </div></div>
+            <div class="item"><div class="value"><button class="btn primary" id="syncNow">立即同步（网盘 + 局域网）</button></div></div>
           </div></div>
         </div>
 
@@ -4117,6 +4631,7 @@ function openSettings(tab = 'general') {
     if (el.dataset.ptab === 'mcp') renderMcpPane();
     if (el.dataset.ptab === 'ai') renderAiPane();
     if (el.dataset.ptab === 'network') renderNetworkPane();
+    if (el.dataset.ptab === 'sync') renderSyncPane();
     if (el.dataset.ptab === 'shortcuts') renderShortcutsPane();
   });
   const tabEl = $(`#prefNav [data-ptab="${tab}"]`) || $('#prefNav [data-ptab="general"]');
@@ -4139,7 +4654,7 @@ function openSettings(tab = 'general') {
       thumbMaxHeight: $('#setThumbH').value ? +$('#setThumbH').value : null,
       thumbGap: $('#setThumbGap').value === '' ? null : +$('#setThumbGap').value,
       privacyPassword: $('#setPrivacyPwd').value.trim() || null,
-      cellInfo: { name: $('#ciName').checked, size: $('#ciSize').checked, dimensions: $('#ciDim').checked, rating: $('#ciRating').checked },
+      cellInfo: { name: $('#ciName').checked, size: true, dimensions: $('#ciDim').checked, rating: $('#ciRating').checked },
       sort: { by: $('#setSortBy').value, dir: $('#setSortDir').value },
       maxCacheSize: $('#setMaxCache').value ? +$('#setMaxCache').value * 1048576 : 0,
       ignoreRules: $('#setIgnoreRules').value.split('\n').map(x => x.trim()).filter(Boolean)
@@ -4148,7 +4663,7 @@ function openSettings(tab = 'general') {
     applyTheme();
   };
   // 改动即存（原「保存设置」按钮已移除，即时生效）
-  ['setLocale', 'setGray', 'setSub', 'setTop', 'setCounts', 'setLeftHand', 'setSound', 'setDbl', 'setWheel', 'setAutoGif', 'setThumbH', 'setThumbGap', 'ciName', 'ciSize', 'ciDim', 'ciRating', 'setSortBy', 'setSortDir', 'setMaxCache', 'setIgnoreRules']
+  ['setLocale', 'setGray', 'setSub', 'setTop', 'setCounts', 'setLeftHand', 'setSound', 'setDbl', 'setWheel', 'setAutoGif', 'setThumbH', 'setThumbGap', 'ciName', 'ciDim', 'ciRating', 'setSortBy', 'setSortDir', 'setMaxCache', 'setIgnoreRules']
     .forEach(id => $('#' + id).addEventListener('change', saveGeneral));
   $('#ignoreReset').onclick = () => { $('#setIgnoreRules').value = DEFAULT_IGNORE_RULES.join('\n'); saveGeneral(); };
   // 初始化：忽略规则与最大缓存（输入框以 MB 为单位，0 为不限；未设置时按原版默认 5120）
@@ -4616,6 +5131,104 @@ function renderNetworkPane() {
     $('#proxyHost').onchange = saveProxy;
     $('#proxyPort').onchange = saveProxy;
   });
+}
+
+// ---- 同步页：网盘连接（阿里云盘/蓝奏云盘/百度云盘，参考 CloudDrive）+ 局域网同步（同步接口留口） ----
+async function renderSyncPane() {
+  const cd = await api('/cloud-drives').catch(() => null);
+  const lr = await api('/lan-roots').catch(() => null);
+  const drives = (cd && cd.drives) || [];
+  const types = (cd && cd.types) || {};
+  const roots = (lr && lr.roots) || [];
+  const cs = (cd && cd.sync) || {};
+  const ls = (lr && lr.sync) || {};
+  const cdList = $('#cdList');
+  if (cdList) {
+    cdList.innerHTML = drives.length ? drives.map(d => `
+      <div class="item"><div class="value" style="width:100%;display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+        <span style="min-width:88px">${esc((types[d.type] && types[d.type].name) || d.type)}</span>
+        <span style="flex:1;min-width:120px">${esc(d.name)}</span>
+        <span class="muted" style="font-size:12px">${d.lastSync ? '上次同步 ' + fmtDate(d.lastSync) : '未同步'}</span>
+        <label class="ck-row"><input type="checkbox" data-cd-on="${d.id}" ${d.enabled ? 'checked' : ''}> 启用</label>
+        <button class="btn sm" data-cd-test="${d.id}">测试连接</button>
+        <button class="btn sm danger" data-cd-del="${d.id}">删除</button>
+      </div></div>`).join('') : '<div class="extra">还没有网盘连接。选择类型后点「添加连接」。</div>';
+    cdList.onclick = async e => {
+      const del = e.target.closest('[data-cd-del]');
+      if (del) { await api('/cloud-drives/' + del.dataset.cdDel, 'DELETE'); renderSyncPane(); return; }
+      const test = e.target.closest('[data-cd-test]');
+      if (test) {
+        const r = await api('/cloud-drives/' + test.dataset.cdTest + '/test', 'POST').catch(() => null);
+        toast(r && r.ok ? '连接成功' : ((r && r.error) || '连接失败（同步接口尚未开发，已留接口）'));
+      }
+    };
+    cdList.onchange = async e => {
+      const on = e.target.closest('[data-cd-on]');
+      if (on) await api('/cloud-drives/' + on.dataset.cdOn, 'PATCH', { enabled: on.checked });
+    };
+  }
+  const lrList = $('#lrList');
+  if (lrList) {
+    lrList.innerHTML = roots.length ? roots.map(r => `
+      <div class="item"><div class="value" style="width:100%;display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+        <span style="flex:1;min-width:180px;font-family:Consolas,monospace;font-size:12px">${esc(r.path)}</span>
+        <span class="muted" style="font-size:12px">${r.lastSync ? '上次同步 ' + fmtDate(r.lastSync) : '未同步'}</span>
+        <button class="btn sm" data-lr-sync="${r.id}">同步</button>
+        <button class="btn sm danger" data-lr-del="${r.id}">删除</button>
+      </div></div>`).join('') : '<div class="extra">还没有局域网同步文件夹。输入网络路径后点「添加」。</div>';
+    lrList.onclick = async e => {
+      const del = e.target.closest('[data-lr-del]');
+      if (del) { await api('/lan-roots/' + del.dataset.lrDel, 'DELETE'); renderSyncPane(); return; }
+      const sync = e.target.closest('[data-lr-sync]');
+      if (sync) {
+        toast('正在同步局域网索引…');
+        const r = await api('/lan-roots/' + sync.dataset.lrSync + '/sync', 'POST').catch(() => null);
+        const rr = r && r.results && r.results[0];
+        toast(rr && rr.ok ? `同步完成：新增 ${rr.added || 0}，移除 ${rr.removed || 0}` : ((rr && rr.error) || '同步失败'));
+        renderSyncPane();
+      }
+    };
+  }
+  const lrAuto = $('#lrAuto'), lrInterval = $('#lrInterval');
+  if (lrAuto) lrAuto.checked = ls.enabled !== false;
+  if (lrInterval) lrInterval.value = ls.intervalMin || 10;
+  const cdAuto = $('#cdAuto'), cdInterval = $('#cdInterval');
+  if (cdAuto) cdAuto.checked = cs.enabled !== false;
+  if (cdInterval) cdInterval.value = cs.intervalMin || 30;
+  const saveSyncCfg = () => api('/settings', 'POST', {
+    lanSync: { enabled: $('#lrAuto').checked, intervalMin: +$('#lrInterval').value || 10 },
+    cloudSync: { enabled: $('#cdAuto').checked, intervalMin: +$('#cdInterval').value || 30 }
+  });
+  ['#lrAuto', '#lrInterval', '#cdAuto', '#cdInterval'].forEach(s => {
+    const el = $(s);
+    if (el) el.onchange = async () => { await saveSyncCfg(); toast('同步配置已保存'); };
+  });
+  const cdAdd = $('#cdAdd');
+  if (cdAdd) cdAdd.onclick = async () => {
+    const r = await api('/cloud-drives', 'POST', { type: $('#cdType').value, name: $('#cdName').value.trim() });
+    if (r && r.ok) { toast('已添加网盘连接（同步接口已留口）'); $('#cdName').value = ''; renderSyncPane(); }
+    else toast((r && r.error) || '添加失败');
+  };
+  const lrAdd = $('#lrAdd');
+  if (lrAdd) lrAdd.onclick = async () => {
+    const p = $('#lrPath').value.trim();
+    if (!p) { toast('请输入网络文件夹路径'); return; }
+    const r = await api('/lan-roots', 'POST', { path: p });
+    if (r && r.ok) { toast('已添加局域网同步文件夹'); $('#lrPath').value = ''; renderSyncPane(); }
+    else toast((r && r.error) || '添加失败');
+  };
+  const syncNow = $('#syncNow');
+  if (syncNow) syncNow.onclick = async () => {
+    toast('正在同步网盘与局域网索引…');
+    const lan = await api('/lan-sync', 'POST', { force: true }).catch(() => null);
+    const cloud = await api('/cloud-sync', 'POST').catch(() => null);
+    const lanN = ((lan && lan.results) || []).reduce((m, x) => m + (x.added || 0) + (x.removed || 0), 0);
+    const cloudList = (cloud && cloud.results) || [];
+    const cloudMsg = cloudList.length ? (cloudList.every(x => x.ok) ? '网盘同步完成' : '网盘同步接口尚未开发（已留接口）') : '未配置网盘连接';
+    toast(`同步完成：局域网索引变动 ${lanN} 项；${cloudMsg}`);
+    renderSyncPane();
+    refresh();
+  };
 }
 
 function copyText(t, msg) {
@@ -5186,13 +5799,16 @@ function setCellSize(v) {
   document.documentElement.style.setProperty('--zpct', (((val - 78) / (300 - 78)) * 100).toFixed(1) + '%');
   const min = Math.round(val * 0.86);
   $('#grid').style.gridTemplateColumns = `repeat(auto-fill, minmax(${min}px, 1fr))`;
+  // 缩略框高度随缩放同步（默认档 145 → 116px 与原值一致）：格子放大时缩略图真正变大，且始终被框约束
+  document.documentElement.style.setProperty('--thumb-box-h', Math.round(val * 0.8) + 'px');
   applyThumbPrefs();
 }
 function applyThumbPrefs() {
   const g = state.settings.thumbGap;
   $('#grid').style.gap = (g === null || g === undefined || g === '') ? '' : g + 'px';
   const h = state.settings.thumbMaxHeight;
-  document.documentElement.style.setProperty('--thumb-max-h', (h === null || h === undefined || h === '') ? 'none' : h + 'px');
+  // 空 = 不额外收紧（100% 以缩略框高度为准）；此前写 'none' 会解除高度约束 → 竖版图溢出压住文件名
+  document.documentElement.style.setProperty('--thumb-max-h', (h === null || h === undefined || h === '') ? '100%' : h + 'px');
 }
 function selectAll() {
   currentList.forEach(f => sel.add(f.id));
@@ -5207,7 +5823,7 @@ function newFolder(parentId) {
       label: '创建', kind: 'primary', onClick: async () => {
         const name = $('#mInput').value.trim();
         if (!name) return true;
-        await api('/folders', 'POST', { name, parentId: parentId || view.folderId || 'root' });
+        await api('/folders', 'POST', { name, parentId: parentId || view.folderId || 'root', scope: dataScope });
         refresh();
         toast('文件夹已创建');
       }
@@ -5225,7 +5841,7 @@ function newBoard(editBoard) {
     <p>最低评分：</p>
     <select id="mRating">${[0, 1, 2, 3, 4, 5].map(r => `<option value="${r}" ${flt.ratingMin === r ? 'selected' : ''}>${r ? r + ' 星以上' : '不限'}</option>`).join('')}</select>
     <p>类型：</p>
-    <select id="mType"><option value="">不限</option>${Object.keys(TYPE_LABELS).map(t => `<option value="${t}" ${(flt.types || [])[0] === t ? 'selected' : ''}>${TYPE_LABELS[t]}</option>`).join('')}</select>
+    <select id="mType"><option value="">不限</option>${visibleTypeFormats().map(g => `<optgroup label="${esc(g.label)}">${g.exts.map(x => `<option value="${x}" ${(flt.types || [])[0] === x ? 'selected' : ''}>${x.toUpperCase()}</option>`).join('')}</optgroup>`).join('')}</select>
     <p><label><input type="checkbox" id="mFav" ${flt.favorite ? 'checked' : ''}> 仅收藏</label></p>
   `, [
     { label: '取消', kind: 'ghost' },
@@ -5242,7 +5858,7 @@ function newBoard(editBoard) {
         if (ty) filters.types = [ty];
         if ($('#mFav').checked) filters.favorite = true;
         if (editBoard) await api(`/boards/${b.id}`, 'PATCH', { name, filters });
-        else await api('/boards', 'POST', { name, filters });
+        else await api('/boards', 'POST', { name, filters, scope: dataScope });
         refresh();
         toast(editBoard ? '看板已更新' : '看板已创建');
       }
@@ -5272,7 +5888,7 @@ function startInlineTagCreate(gid) {
   const submit = async () => {
     const name = inp.value.trim();
     if (!name) { toast('标签名称不能为空'); return; }
-    const r = await api('/tags', 'POST', { name, groupId: gid });
+    const r = await api('/tags', 'POST', { name, groupId: gid, scope: dataScope });
     if (r.error) { toast(r.error); return; }
     toast('已成功创建标签');
     refresh();
@@ -5306,7 +5922,7 @@ function startInlineGroupCreate() {
   const submit = async () => {
     const name = inp.value.trim();
     if (!name) { toast('标签组名不为空'); return; }
-    const r = await api('/tagGroups', 'POST', { name, color: TAG_COLORS[0].hex });
+    const r = await api('/tagGroups', 'POST', { name, color: TAG_COLORS[0].hex, scope: dataScope });
     if (r.error) { toast(r.error); return; }
     toast('标签组已创建');
     refresh();
@@ -5367,7 +5983,7 @@ function saveAsBoard() {
     { label: '创建', kind: 'primary', onClick: async () => {
       const name = ($('#mBoardName').value || '').trim();
       if (!name) return true;
-      await api('/boards', 'POST', { name, filters: bf });
+      await api('/boards', 'POST', { name, filters: bf, scope: dataScope });
       refresh();
       toast(`看板「${name}」已创建`);
     } }
@@ -5462,14 +6078,15 @@ async function batchAction(action) {
         label: '移动', kind: 'primary', onClick: async () => {
           const dest = $('#mFolder').value;
           const olds = ids.map(id => ({ id, folderId: (state.files.find(x => x.id === id) || {}).folderId }));
-          await api('/batch', 'POST', { action: 'move', ids, value: dest });
+          const r = await api('/batch', 'POST', { action: 'move', ids, value: dest });
           pushUndo({
             label: `移动 ${ids.length} 个文件`,
             undo: async () => { for (const o of olds) await api(`/file/${o.id}`, 'PATCH', { folderId: o.folderId }); },
             redo: () => api('/batch', 'POST', { action: 'move', ids, value: dest })
           });
           sel.clear(); refresh();
-          toast('已移动');
+          const nFail = ((r && r.failed) || []).length;
+          toast(nFail ? `已移动 ${ids.length - nFail} 个文件，${nFail} 个因被占用移动失败，请稍候重试` : '已移动');
         }
       }
     ]);
@@ -5506,6 +6123,11 @@ async function batchAction(action) {
 /* ================= 上传 ================= */
 async function uploadFiles(files, folderId) {
   if (roGuard()) return;
+  if (dataScope !== 'local') {
+    // 本机副本导入只能落「本机」范围（局域网/网盘范围里放的是网络链接，不复制源文件）
+    toast(`当前在「${dataScope === 'lan' ? '局域网' : '网盘'}」数据范围，副本导入需回到「本机」——已自动切换`);
+    setScope('local');
+  }
   const target = folderId || view.folderId || 'root';
   const task = { id: 't' + Date.now(), name: `导入 ${files.length} 个文件`, total: files.length, done: 0, status: 'running' };
   tasks.unshift(task);
@@ -5526,6 +6148,44 @@ async function uploadFiles(files, folderId) {
   updateTaskBadge();
   await refresh();
   toast(`导入完成：${ok} 个文件`);
+}
+
+/* ================= 局域网网盘链接导入（不拖动源文件，只建连接） ================= */
+// 浏览器安全限制拿不到拖入文件的完整路径：拖放带路径文本（uri-list/text）时直接建链接；
+// 资源管理器拖放可用 Alt+拖放（或菜单「添加网络链接」）弹窗粘贴来源网络路径。双击条目=通过文件连接打开源文件。
+async function importNetworkLinks(paths, folderId) {
+  if (roGuard()) return;
+  const list = (paths || []).map(s => String(s || '').trim()).filter(Boolean);
+  if (!list.length) return;
+  const target = folderId || ((dataScope !== 'local' && view.folderId && view.folderId !== 'root') ? view.folderId : null);
+  const r = await api('/link-import', 'POST', { paths: list, folderId: target });
+  if (r && r.ok) {
+    if (dataScope !== 'lan') setScope('lan');   // 链接数据进「局域网」命名空间，自动切过去
+    await refresh();
+    toast(`已创建 ${r.imported} 个网络链接（未复制源文件）` + ((r.skipped && r.skipped.length) ? `；${r.skipped.length} 个本机磁盘路径已跳过（仅支持网络路径）` : ''));
+  } else {
+    toast((r && r.error) || '链接导入失败');
+  }
+}
+// 添加网络链接对话框：粘贴网络路径（一行一个，文件或文件夹均可）
+function openLinkImportDialog(folderId, prefillNames) {
+  const hint = (prefillNames && prefillNames.length)
+    ? `拖入了 ${prefillNames.length} 个文件（${esc(prefillNames.slice(0, 3).join('、'))}${prefillNames.length > 3 ? ' …' : ''}）。浏览器安全限制不提供完整路径——请在下方补全来源网络路径（如 <code>\\\\server\\share\\素材</code>）。`
+    : '每行一个网络路径（UNC <code>\\\\server\\share\\file.jpg</code> 或映射盘 <code>Z:\\file.jpg</code>），文件或文件夹均可。';
+  modal('添加网络链接', `
+    <p style="margin:0 0 8px">${hint}</p>
+    <textarea id="mLinkPaths" rows="6" style="width:100%" placeholder="\\\\server\\share\\素材\\a.jpg&#10;\\\\server\\share\\素材\\b.mp4"></textarea>
+    <p style="margin:8px 0 0;opacity:.75;font-size:12px">只在本地创建连接，不复制、不移动源文件；双击条目通过文件连接打开源文件。链接数据保存在「局域网」数据范围内，目录/标签与本机数据互相隔离。</p>
+  `, [
+    { label: '取消', kind: 'ghost' },
+    {
+      label: '创建链接', kind: 'primary', onClick: async () => {
+        const paths = ($('#mLinkPaths').value || '').split(/[\r\n]+/).map(s => s.trim()).filter(Boolean);
+        if (!paths.length) { toast('请输入至少一个网络路径'); return true; }
+        await importNetworkLinks(paths, folderId);
+      }
+    }
+  ]);
 }
 
 /* ================= 菜单 ================= */
@@ -5714,8 +6374,21 @@ function setSubFolderSort(v) {
 // 文件夹的真实磁盘路径（无本地路径返回 null）
 function folderFsPath(f) {
   if (!f) return state.rootDir || null;
+  if (f.linkPath) return f.linkPath;
+  if (scopeOf(f) !== 'local') return null;   // 局域网/网盘命名空间的目录没有本机路径
   if (f.path && state.rootDir) return state.rootDir.replace(/[\\/]+$/, '') + '\\' + String(f.path).replace(/\//g, '\\');
   if (f.path && isLocalPath(f.path)) return f.path;
+  // 文件夹条目没有 path 字段：按 parentId 链向上拼出相对路径（与服务端 folderRelOf 同口径），再拼 rootDir
+  if (state.rootDir && state.folders) {
+    const parts = [];
+    let cur = f;
+    let guard = 0;
+    while (cur && cur.id !== 'root' && guard++ < 64) {
+      parts.unshift(String(cur.name || '未命名').replace(/[\\/:*?"<>|]/g, '_'));
+      cur = state.folders.find(x => x.id === cur.parentId);
+    }
+    if (parts.length) return state.rootDir.replace(/[\\/]+$/, '') + '\\' + parts.join('\\');
+  }
   return null;
 }
 function renameFolderDialog(f) {
@@ -5811,6 +6484,7 @@ function emptyAreaItems() {
     },
     ...(mod ? [{ sep: true },
       { label: '压缩图片', icon: pluginIcon('#3b82f6', '↓'), act: () => openCompressDialog() },
+      { label: '文件去重', icon: pluginIcon('#10b981', '≡'), act: () => openDedupeDialog() },
       { label: '编辑图片', icon: pluginIcon('#06b6d4', '✎'), act: () => openSettings('plugins') },
       { label: '转换', icon: pluginIcon('#8b5cf6', '⇄'), act: () => openConverterDialog() }] : [])
   ];
@@ -5834,6 +6508,27 @@ function folderCtxItems(f) {
       { label: '创建同级文件夹', act: () => newFolder(f.parentId || 'root') },
       { label: '创建子文件夹', act: () => newFolder(f.id) }] : []),
     { sep: true },
+    {
+      label: '解除占用', act: async () => {
+        toast('正在查询占用情况…');
+        const r = await api(`/folder/${f.id}/unlock`, 'POST');
+        if (!r || r.error) return toast((r && r.error) || '查询失败');
+        if (!r.locked) return toast('文件夹内没有文件被占用');
+        const names = (r.processes || []).map(p => `${p.name}(PID:${p.pid})`).join('、');
+        const detail = (r.files || []).slice(0, 5).join('、');
+        modal('解除文件夹占用', `<p>文件夹内 <b>${r.locked}</b> 个文件被占用${detail ? '：' + esc(detail) : ''}。</p>${names ? `<p style="color:#f87171;margin:8px 0;word-break:break-all">${esc(names)}</p>` : ''}<p>是否强制结束这些进程以解除占用？</p>`, [
+          { label: '取消', kind: 'ghost' },
+          {
+            label: '强制解除', kind: 'primary', onClick: async () => {
+              const r2 = await api(`/folder/${f.id}/unlock`, 'POST', { force: true });
+              if (r2 && r2.locked === 0) toast('文件夹占用已全部解除');
+              else if (r2) toast(`仍有 ${r2.locked} 个文件被占用`);
+              else toast('解除失败');
+            }
+          }
+        ]);
+      }
+    },
     { label: '展开所有子文件夹', act: () => setAllDescOpen(f.id, true) },
     { label: '收起所有子文件夹', act: () => setAllDescOpen(f.id, false) },
     ...(mod ? [{ sep: true },
@@ -5869,7 +6564,12 @@ function folderCtxItems(f) {
     ...(mod ? [{ sep: true },
       { label: '重新加载文件夹', act: () => refresh() }] : []),
     { sep: true },
-    { label: '同步', sub: [{ label: '云同步为在线服务，暂不复刻', disabled: true }] },
+    {
+      label: '同步', sub: [
+        { label: '局域网刷新', act: syncLanNow },
+        { label: '网盘刷新', act: syncCloudNow },
+      ]
+    },
     ...(mod ? [{ sep: true },
       {
         // 共享（仅主机设置）：共享后局域网用户可编辑保存此文件夹内文件（含子树），删除始终禁止
@@ -5909,7 +6609,6 @@ function viewMenuItems() {
     {
       label: '显示文件信息', sub: [
         { label: '名称', check: ci.name !== false, act: () => toggleCellInfo('name') },
-        { label: '大小', check: ci.size !== false, act: () => toggleCellInfo('size') },
         { label: '尺寸', check: ci.dimensions !== false, act: () => toggleCellInfo('dimensions') },
         { label: '评分', check: ci.rating !== false, act: () => toggleCellInfo('rating') }
       ]
@@ -5952,6 +6651,29 @@ async function thumbFromClipboard(id) {
 }
 // 「选择打开方式」子菜单的系统应用占位列表（原版为系统关联应用，网页版取不到枚举）
 const OPEN_WITH_APPS = ['Trae', 'Visual Studio Code', '记事本', '画图', '照片', '电影和电视', 'Microsoft Edge'];
+// 右键「同步」子菜单功能键：立即刷新局域网 / 网盘索引
+async function syncLanNow() {
+  toast('正在刷新局域网索引…');
+  try {
+    const r = await api('/lan-sync', 'POST', { force: true });
+    if (r && r.ok) {
+      const rs = r.results || [];
+      toast(`局域网刷新完成：${rs.length} 个同步源，新增 ${rs.reduce((a, x) => a + (x.added || 0), 0)}、移除 ${rs.reduce((a, x) => a + (x.removed || 0), 0)}`);
+      refresh();
+    } else toast((r && r.error) || '局域网刷新失败');
+  } catch { toast('局域网刷新失败'); }
+}
+async function syncCloudNow() {
+  toast('正在刷新网盘索引…');
+  try {
+    const r = await api('/cloud-sync', 'POST');
+    if (r && r.ok) {
+      const fails = (r.results || []).filter(x => !x.ok).map(x => x.error).filter(Boolean);
+      toast(fails.length ? ('网盘刷新：' + fails[0]) : `网盘刷新完成：${(r.results || []).length} 个网盘连接`);
+      refresh();
+    } else toast((r && r.error) || '网盘刷新失败');
+  } catch { toast('网盘刷新失败'); }
+}
 // 同步范围（原版同步子菜单三选一）：本地版仅记录设置
 function setSyncMode(v) {
   state.settings.syncMode = v;
@@ -6003,6 +6725,106 @@ function openCompressDialog() {
   ]);
   setTimeout(() => { const s = $('#cpQ'); if (s) s.oninput = e => $('#cpQVal').textContent = e.target.value; }, 30);
 }
+
+/* ---- 文件去重（dedup 插件，对照原版「合并重复文件」）：扫描重复组 → 每组保留一个 → 其余永久删除并归并元数据 ---- */
+function openDedupeDialog() {
+  if (roGuard()) return;
+  modal('文件去重', `
+    <div class="dd-actions-top">
+      <button class="btn sm primary" id="ddMerge">合并重复项</button>
+      <button class="btn sm ghost" id="ddRescan">重新扫描</button>
+    </div>
+    <div id="ddBody"><div class="v placeholder">正在扫描重复文件（按大小分组后逐一哈希比对）…</div></div>`, [
+    { label: '关闭', kind: 'ghost' }
+  ]);
+  // 两段式确认：第一次点显示「确认永久删除 N 个」，再点才执行（防误触不可恢复删除）
+  let armTimer = null, armed = false;
+  const mergeBtn = () => $('#ddMerge');
+  const planGroups = () => {
+    const box = $('#ddBody');
+    const groups = box ? [...box.querySelectorAll('.dd-group')] : [];
+    const plans = [];
+    for (const gEl of groups) {
+      const items = [...gEl.querySelectorAll('.dd-item')].map(el => ({
+        id: el.dataset.id, importedAt: +el.dataset.importedAt || 0
+      }));
+      if (items.length < 2) continue;
+      const checked = gEl.querySelector('input[type="radio"]:checked');
+      // 未指定保留项 = 自动保留最早导入；否则保留所选
+      const keep = !checked ? items.reduce((a, b) => (a.importedAt <= b.importedAt ? a : b)) : items.find(x => x.id === checked.value);
+      const removeIds = items.filter(x => x.id !== keep.id).map(x => x.id);
+      if (removeIds.length) plans.push({ gEl, keepId: keep.id, removeIds });
+    }
+    return plans;
+  };
+  const resetArm = () => {
+    armed = false;
+    clearTimeout(armTimer);
+    const b = mergeBtn();
+    if (b) { b.textContent = '合并重复项'; b.classList.remove('danger'); }
+  };
+  setTimeout(() => {
+    const mb = $('#ddMerge'), rb = $('#ddRescan');
+    if (rb) rb.onclick = () => { resetArm(); openDedupeDialog(); };
+    if (!mb) return;
+    mb.onclick = async () => {
+      const plans = planGroups();
+      if (!plans.length) return toast('没有可合并的重复组');
+      const total = plans.reduce((s, p) => s + p.removeIds.length, 0);
+      if (!armed) {
+        armed = true;
+        mb.textContent = `⚠ 确认永久删除 ${total} 个重复文件？再点一次执行`;
+        mb.classList.add('danger');
+        clearTimeout(armTimer);
+        armTimer = setTimeout(resetArm, 8000);
+        return;
+      }
+      resetArm();
+      let merged = 0, kept = 0;
+      for (const pl of plans) {
+        try {
+          const r = await api('/dedup/merge', 'POST', { keepId: pl.keepId, removeIds: pl.removeIds });
+          if (r && r.ok) { merged += pl.removeIds.length; kept++; pl.gEl.remove(); }
+        } catch { /* 单组失败不阻塞其余组 */ }
+      }
+      toast(merged ? `去重完成：${kept} 组共删除 ${merged} 个重复文件（元数据已归并）` : '没有执行合并');
+      if (merged) refresh();
+    };
+  }, 30);
+  api('/dedup/scan', 'POST').then(r => {
+    const box = $('#ddBody');
+    if (!box) return;
+    const gs = (r && r.groups) || [];
+    if (!gs.length) { box.innerHTML = '<div class="v placeholder">没有发现重复文件 🎉</div>'; return; }
+    box.innerHTML = `<div class="muted" style="font-size:12px;margin-bottom:8px">发现 <b>${gs.length}</b> 组重复文件。每组保留一个（默认保留最早导入），其余文件将<b>永久删除</b>，其标签 / 评分 / 收藏 / 备注会归并到保留项。</div>` +
+      gs.map((g, gi) => `
+      <div class="dd-group" data-key="${esc(g.key)}">
+        ${g.entries.map(e => `
+        <label class="dd-item" data-id="${esc(e.id)}" data-imported-at="${+e.imported_at || 0}">
+          <input type="radio" name="ddKeep${gi}" value="${esc(e.id)}">
+          <span class="dd-name" title="${esc(e.path || e.name)}">${esc(e.name)}</span>
+          <span class="muted">${fmtSize(e.size || 0)} · 导入 ${e.imported_at ? new Date(e.imported_at).toLocaleDateString() : '—'}</span>
+        </label>`).join('')}
+        <div class="dd-actions"><button class="btn sm ghost" data-dd="keep-auto">保留最早导入</button>
+        <button class="btn sm ghost" data-dd="ignore">忽略此组</button></div>
+      </div>`).join('');
+    box.onclick = async ev => {
+      const gEl = ev.target.closest('.dd-group');
+      if (!gEl) return;
+      if (ev.target.closest('[data-dd="ignore"]')) {
+        await api('/dedup/ignore', 'POST', { key: gEl.dataset.key }).catch(() => {});
+        gEl.remove();
+        toast('已忽略该组');
+      } else if (ev.target.closest('[data-dd="keep-auto"]')) {
+        gEl.querySelectorAll('input[type="radio"]').forEach(r => { r.checked = false; });
+        toast('已设为自动保留最早导入');
+      }
+    };
+  }).catch(e => {
+    const box = $('#ddBody');
+    if (box) box.innerHTML = `<div class="v placeholder">扫描失败：${esc(e.message || '')}</div>`;
+  });
+}
 function openRenameDialog() {
   if (roGuard()) return;
   const ids = [...sel];
@@ -6035,6 +6857,8 @@ function openRenameDialog() {
 /* ---- 文件右键辅助 ---- */
 // 文件在磁盘上的绝对路径（标准库=真实素材位置；否则回退网页 URL）
 function absPathOf(f) {
+  if (f && f.linkPath) return f.linkPath;   // 网络链接条目：原始网络路径（UNC / 映射盘）
+  if (f && f.path && isLocalPath(f.path)) return f.path;
   if (state.rootDir) return state.rootDir.replace(/[\\/]+$/, '') + '\\' + String(f.path).replace(/\//g, '\\');
   return location.origin + `/api/raw/${f.id}`;
 }
@@ -6081,7 +6905,7 @@ async function pasteClipToFolder(folderId) {
   if (!fileClip) return toast('剪贴板为空');
   const { mode, ids } = fileClip;
   for (const id of ids) {
-    if (mode === 'cut') await api(`/file/${id}`, 'PATCH', { folderId });
+    if (mode === 'cut') { const r = await api(`/file/${id}`, 'PATCH', { folderId }); if (r && r.error) toast(r.error); }
     else await api(`/file/${id}/copy`, 'POST', { folderId });
   }
   if (mode === 'cut') fileClip = null;
@@ -6158,7 +6982,12 @@ function showFileCtxMenu(x, y, id) {
   }
   const mod = !isRO();
   // 对照 r5-orig-filemenu.png：条目/顺序/快捷键/勾选列 1:1；Chui 独有能力收进「复制…」「缩略图」子菜单
-  items.push({ label: '在文件资源管理器中显示', accel: 'Ctrl+Enter', act: () => api('/reveal', 'POST', { id }) });
+  items.push({
+    label: '在文件资源管理器中显示', accel: 'Ctrl+Enter', act: async () => {
+      const r = await api('/reveal', 'POST', { id });
+      toast(r && r.ok ? (isRO() ? '已在服务器本机的资源管理器中定位文件' : '已在资源管理器中定位文件') : ((r && r.error) || '打开失败'));
+    }
+  });
   items.push({ label: '在新窗口中打开', act: () => (f.url && isLocalPath(f.url)) ? openLocalPath(f.url) : window.open(f.url ? normUrl(f.url) : '/api/raw/' + id, '_blank', 'noopener') });
   items.push({ label: '在默认应用中打开', accel: 'Ctrl+O', act: () => api('/open', 'POST', { id }) });
   items.push({
@@ -6201,6 +7030,32 @@ function showFileCtxMenu(x, y, id) {
     ]
   });
   items.push({ sep: true });
+  items.push({
+    label: '解除占用', act: async () => {
+      toast('正在查询占用情况…');
+      const r = await api(`/file/${id}/unlock`, 'POST');
+      if (!r || r.error) return toast((r && r.error) || '查询失败');
+      if (!r.locked) return toast('文件未被占用');
+      if (r.processes && r.processes.length) {
+        const names = r.processes.map(p => `${p.name}(PID:${p.pid})`).join('、');
+        modal('解除文件占用', `<p>文件正被以下程序占用：</p><p style="color:#f87171;margin:8px 0;word-break:break-all">${esc(names)}</p><p>是否强制结束这些进程以解除占用？</p>`, [
+          { label: '取消', kind: 'ghost' },
+          {
+            label: '强制解除', kind: 'primary', onClick: async () => {
+              const r2 = await api(`/file/${id}/unlock`, 'POST', { force: true });
+              if (r2 && r2.unlocked) toast('文件占用已解除');
+              else if (r2 && r2.processes && r2.processes.length) {
+                const n2 = r2.processes.map(p => `${p.name}(PID:${p.pid})`).join('、');
+                toast('以下进程未能结束：' + n2);
+              } else toast('解除失败，文件仍被占用');
+            }
+          }
+        ]);
+      } else {
+        toast('文件被占用，但无法确定占用进程（可能是系统或驱动层锁定）');
+      }
+    }
+  });
   items.push({ label: '移到文件夹...', accel: 'F', disabled: !mod, act: () => { sel.clear(); sel.add(id); paintSelection(); batchAction('move'); } });
   items.push({ label: '添加到看板...', accel: 'B', disabled: !mod, act: () => { sel.clear(); sel.add(id); paintSelection(); batchAction('toBoard'); } });
   if (view.boardId) items.push({
@@ -6273,6 +7128,9 @@ function showFileCtxMenu(x, y, id) {
   items.push({
     // 取证 B（r5x-orig-sub-sync.png）：☑本地和云端 / ☐仅云端文件 / ☐仅本地文件（单选 check）
     label: '同步', sub: [
+      { label: '局域网刷新', act: syncLanNow },
+      { label: '网盘刷新', act: syncCloudNow },
+      { sep: true },
       { label: '本地和云端', check: (state.settings.syncMode || 'both') === 'both', act: () => setSyncMode('both') },
       { label: '仅云端文件', check: state.settings.syncMode === 'cloud', act: () => setSyncMode('cloud') },
       { label: '仅本地文件', check: state.settings.syncMode === 'local', act: () => setSyncMode('local') }
@@ -6299,6 +7157,7 @@ function showFileCtxMenu(x, y, id) {
     items.push({ label: '编辑图片', icon: pluginIcon('#06b6d4', '✎'), act: () => openSettings('plugins') });
     items.push({ label: '压缩图片', icon: pluginIcon('#3b82f6', '↓'), act: () => { sel.clear(); sel.add(id); paintSelection(); openCompressDialog(); } });
     items.push({ label: '转换', icon: pluginIcon('#8b5cf6', '⇄'), act: () => { sel.clear(); sel.add(id); paintSelection(); openConverterDialog(); } });
+    if (f.type === 'archive') items.push({ label: '解压到…', icon: pluginIcon('#f59e0b', '🗜'), act: () => openArchiveExtractDialog(f, () => []) });
   }
   showCtxMenu(x, y, items);
 }
@@ -6362,7 +7221,21 @@ function showAppMenu(x, y) {
         { sep: true },
         { label: '备份数据库', mut: true, act: () => toast('已开始备份数据库') },
         { sep: true },
-        { label: '立即同步', mut: true, act: () => toast('云同步为在线服务，暂不复刻') },
+        {
+          // 同步功能扩展：立即同步 = 网盘（接口留口）+ 局域网内文件夹的索引数据
+          label: '立即同步', mut: true, act: async () => {
+            toast('正在同步网盘与局域网索引…');
+            const lan = await api('/lan-sync', 'POST', { force: true }).catch(() => null);
+            const cloud = await api('/cloud-sync', 'POST').catch(() => null);
+            const lanN = ((lan && lan.results) || []).reduce((m, x) => m + (x.added || 0) + (x.removed || 0), 0);
+            const cloudList = (cloud && cloud.results) || [];
+            const cloudMsg = cloudList.length
+              ? (cloudList.every(x => x.ok) ? '网盘同步完成' : '网盘同步接口尚未开发（已留接口）')
+              : '未配置网盘连接';
+            toast(`同步完成：局域网索引变动 ${lanN} 项；${cloudMsg}`);
+            refresh();
+          }
+        },
         {
           label: state.settings.syncPaused ? '继续同步' : '暂停同步', mut: true, act: () => confirmDialog(state.settings.syncPaused ? '继续同步' : '暂停同步', `确定要${state.settings.syncPaused ? '继续' : '暂停'}同步吗？`, () => {
             state.settings.syncPaused = !state.settings.syncPaused;
@@ -6385,6 +7258,7 @@ function showAppMenu(x, y) {
             { label: '导入文件...', act: () => $('#filePicker').click() },
             { label: '导入文件夹...', act: () => $('#dirPicker').click() },
             { sep: true },
+            { label: '添加网络链接（不复制源文件）...', act: () => openLinkImportDialog() },
             { label: '安装导入插件...', act: () => openSettings('plugins') }
           ]
         },
@@ -6479,9 +7353,7 @@ function closePopups() {
 function toggleKeywordBox() {
   // 手机版：搜索改走全屏覆盖层
   if (isMobile()) { openMobileSearch(); return; }
-  // 顶栏搜索框默认收起（原版形态）：先展开再聚焦
-  const box = $('#kwBox');
-  if (box) box.classList.remove('hidden');
+  // 搜索框已常驻固定在前进按钮右侧：直接聚焦
   const i = $('#kwInput');
   if (i) { i.focus(); i.select(); }
 }
@@ -6494,6 +7366,138 @@ function placePopup(pop, anchor) {
   pop.style.left = Math.max(8, Math.min(r.left, window.innerWidth - pop.offsetWidth - 8)) + 'px';
 }
 
+// 「日期」筛选下拉：参考原版设置——左侧年/月列表（带数量）、右侧月历选日、底部「最近」预设与「日期类型」
+function bindDateFilterChip(chip) {
+  chip.addEventListener('click', () => {
+    const exist = document.querySelector('.f-popup');
+    const isSame = exist && exist._anchor === chip;
+    closePopups();
+    if (isSame) return;
+    const pop = document.createElement('div');
+    pop.className = 'f-popup date-popup';
+    pop._anchor = chip;
+    const cur = () => filters.dateType === 'mtime' ? 'mtime' : 'imported';
+    let cal = (() => {
+      const r = filters.dateRange;
+      if (r && r[0]) { const d = new Date(r[0]); return { y: d.getFullYear(), m: d.getMonth() + 1 }; }
+      const n = new Date(); return { y: n.getFullYear(), m: n.getMonth() + 1 };
+    })();
+    const keyOf = ts => { const d = new Date(ts); return d.getFullYear() + '/' + String(d.getMonth() + 1).padStart(2, '0'); };
+    const render = () => {
+      // 左：按年分组的月份列表（数量=当月文件数，口径跟随「日期类型」；与列表同口径：排除废纸篓/隐私文件）
+      const months = new Map();
+      const daySet = new Set();   // 当前显示月内有文件的日子 → 日历红点
+      const effHidden = effHiddenFn();
+      for (const f of state.files) {
+        if (scopeOf(f) !== dataScope) continue;
+        if (view.nav === 'trash' ? !f.trashed : f.trashed) continue;
+        if (view.nav === 'privacy' ? !effHidden(f) : effHidden(f)) continue;
+        const ts = cur() === 'mtime' ? (f.mtime || f.importedAt) : f.importedAt;
+        if (!ts) continue;
+        const k = keyOf(ts);
+        months.set(k, (months.get(k) || 0) + 1);
+        const dd = new Date(ts);
+        if (dd.getFullYear() === cal.y && (dd.getMonth() + 1) === cal.m) daySet.add(dd.getDate());
+      }
+      const keys = [...months.keys()].sort().reverse();
+      const years = [...new Set(keys.map(k => k.slice(0, 4)))].sort().reverse();
+      const r = filters.dateRange;
+      const selKey = r && r[0] ? keyOf(r[0]) : null;
+      let left = '';
+      for (const y of years) {
+        left += `<div class="dt-year">${y}</div>`;
+        for (const k of keys.filter(k => k.startsWith(y + '/'))) {
+          left += `<div class="dt-month ${selKey === k ? 'sel' : ''}" data-month="${k}"><span>${k}</span><span class="dt-cnt">${months.get(k)}</span></div>`;
+        }
+      }
+      pop.querySelector('.dt-left').innerHTML = left || '<div class="dt-empty">暂无数据</div>';
+      // 右：月历（周一开始；今天/有文件的日子标红点；选中月/日高亮）
+      const days = new Date(cal.y, cal.m, 0).getDate();
+      const startDow = (new Date(cal.y, cal.m - 1, 1).getDay() + 6) % 7;
+      const n = new Date();
+      const isMonthSel = selKey === cal.y + '/' + String(cal.m).padStart(2, '0');
+      const selDay = isMonthSel && r && r[0] && r[1] && (r[1] - r[0]) < 864e5 ? new Date(r[0]).getDate() : -1;
+      let cells = '';
+      for (let i = 0; i < startDow; i++) cells += '<span class="dt-day empty"></span>';
+      for (let d = 1; d <= days; d++) {
+        const today = n.getFullYear() === cal.y && (n.getMonth() + 1) === cal.m && n.getDate() === d;
+        cells += `<span class="dt-day ${isMonthSel && selDay < 0 ? 'in-sel' : ''} ${selDay === d ? 'sel' : ''} ${today ? 'today' : ''} ${daySet.has(d) ? 'has-file' : ''}" data-day="${cal.y}-${cal.m}-${d}">${d}</span>`;
+      }
+      pop.querySelector('.dt-cal-title').textContent = `${cal.y}年${cal.m}月`;
+      pop.querySelector('.dt-days').innerHTML = cells;
+      pop.querySelector('#dtRecent').value = filters.date ? String(filters.date) : '';
+      pop.querySelector('#dtType').value = cur();
+    };
+    pop.innerHTML = `
+      <div class="dt-body">
+        <div class="dt-left"></div>
+        <div class="dt-right">
+          <div class="dt-cal-head"><button class="dt-nav" data-nav="-1">←</button><span class="dt-cal-title"></span><button class="dt-nav" data-nav="1">→</button></div>
+          <div class="dt-week"><span>一</span><span>二</span><span>三</span><span>四</span><span>五</span><span>六</span><span>日</span></div>
+          <div class="dt-days"></div>
+        </div>
+      </div>
+      <div class="dt-bottom">
+        <select id="dtRecent" title="最近">
+          <option value="">最近</option>
+          <option value="1">今天</option>
+          <option value="7">最近 7 天</option>
+          <option value="30">最近 30 天</option>
+          <option value="90">最近 90 天</option>
+        </select>
+        <label class="dt-type">日期类型
+          <select id="dtType">
+            <option value="imported">导入时间</option>
+            <option value="mtime">修改时间</option>
+          </select>
+        </label>
+      </div>`;
+    placePopup(pop, chip);
+    render();
+    pop.onclick = e => {
+      const m = e.target.closest('[data-month]');
+      if (m) {
+        const [y, mo] = m.dataset.month.split('/').map(Number);
+        const s = new Date(y, mo - 1, 1).getTime(), t = new Date(y, mo, 0, 23, 59, 59, 999).getTime();
+        // 取消判定比对完整区间：避免「选中整月后点 1 号」被误判为取消（起点相同但语义是收窄到当天）
+        const same = filters.dateRange && filters.dateRange[0] === s && filters.dateRange[1] === t;
+        filters.dateRange = same ? null : [s, t];
+        filters.date = null;
+        cal = { y, m: mo };
+        refreshChips(); renderContent(); render();
+        return;
+      }
+      const d = e.target.closest('[data-day]');
+      if (d && !d.classList.contains('empty')) {
+        const [y, mo, dd] = d.dataset.day.split('-').map(Number);
+        const s = new Date(y, mo - 1, dd).getTime(), t = new Date(y, mo - 1, dd, 23, 59, 59, 999).getTime();
+        const same = filters.dateRange && filters.dateRange[0] === s && filters.dateRange[1] === t;
+        filters.dateRange = same ? null : [s, t];
+        filters.date = null;
+        refreshChips(); renderContent(); render();
+        return;
+      }
+      const nav = e.target.closest('[data-nav]');
+      if (nav) {
+        let { y, m } = cal;
+        m += Number(nav.dataset.nav);
+        if (m < 1) { m = 12; y--; }
+        if (m > 12) { m = 1; y++; }
+        cal = { y, m };
+        render();
+      }
+    };
+    pop.querySelector('#dtRecent').onchange = e => {
+      filters.date = e.target.value ? +e.target.value : null;
+      filters.dateRange = null;
+      refreshChips(); renderContent(); render();
+    };
+    pop.querySelector('#dtType').onchange = e => {
+      filters.dateType = e.target.value;
+      refreshChips(); renderContent(); render();
+    };
+  });
+}
 function bindFilterChip(chip, buildItems) {
   chip.addEventListener('click', () => {
     const exist = document.querySelector('.f-popup');
@@ -6593,9 +7597,15 @@ function bindTagFilterChip(chip) {
 }
 
 const DURATION_MAP = { d1: [0, 30], d2: [30, 60], d3: [60, 300], d4: [300, 0] };
+// 顶部搜索框内「搜索模式」标签（关键词/文件名/标签）与当前 filters.kwField 同步（默认关键词）
+function syncKwFieldLabel() {
+  const lbl = $('#kwFieldLabel');
+  if (lbl) lbl.textContent = filters.kwField === 'filename' ? '文件名' : filters.kwField === 'tag' ? '标签' : '关键词';
+}
 window.__f = {
   setKwField(v) {
     filters.kwField = v;
+    syncKwFieldLabel();
     closePopups();
     toggleKeywordBox(true);
     onKwChanged();
@@ -6632,10 +7642,6 @@ window.__f = {
     filters.size = (filters.size && String(filters.size) === String(map[v])) ? null : map[v];
     refreshChips(); renderContent();
   },
-  setDate(v) {
-    filters.date = filters.date === +v ? null : +v;
-    refreshChips(); renderContent();
-  },
   setDuration(v) {
     filters.duration = (filters.duration && JSON.stringify(filters.duration) === JSON.stringify(DURATION_MAP[v])) ? null : DURATION_MAP[v];
     refreshChips(); renderContent();
@@ -6646,15 +7652,6 @@ window.__f = {
     closePopups();
     refreshChips(); renderContent();
     toast(v === 'all' ? '筛选匹配：全部匹配（同时满足）' : v === 'none' ? '筛选匹配：排除匹配（选中项不出现）' : '筛选匹配：任意匹配（满足其一）');
-  },
-  applyDateRange() {
-    const fv = ($('#fpDFrom') || {}).value || '';
-    const tv = ($('#fpDTo') || {}).value || '';
-    const f = fv ? new Date(fv + 'T00:00:00').getTime() : null;
-    const t = tv ? new Date(tv + 'T23:59:59').getTime() : null;
-    filters.dateRange = (f || t) ? [f, t] : null;
-    filters.date = null;
-    closePopups(); refreshChips(); renderContent();
   }
 };
 
@@ -6712,7 +7709,7 @@ function filterValueText(kind) {
     if (id === '__untagged__') return '无标签';
     const t = (state.tags || []).find(v => v.id === id); return t ? t.name : id;
   }).join('、');
-  if (kind === 'type') return filters.types.map(k => (TYPE_LABELS || {})[k] || k).join('、');
+  if (kind === 'type') return filters.types.map(k => (TYPE_LABELS || {})[k] || String(k).toUpperCase()).join('、');
   if (kind === 'shape') return (FILTER_TOKEN_TEXT.shape || {})[filters.shape] || filters.shape;
   if (kind === 'rating') return '≥' + '★'.repeat(filters.ratingMin);
   if (kind === 'size') return (FILTER_TOKEN_TEXT.size || {})[filters.size] || filters.size;
@@ -6735,11 +7732,11 @@ function snapshotFilters() {
   return JSON.parse(JSON.stringify({
     kw: filters.kw, kwField: filters.kwField, folders: filters.folders, tags: filters.tags,
     types: filters.types, shape: filters.shape, ratingMin: filters.ratingMin, size: filters.size,
-    date: filters.date, duration: filters.duration, dateRange: filters.dateRange, matchMode: filters.matchMode
+    date: filters.date, dateType: filters.dateType, duration: filters.duration, dateRange: filters.dateRange, matchMode: filters.matchMode
   }));
 }
 function restoreFilters(s) {
-  const base = { kw: '', kwField: 'name', folders: [], tags: [], types: [], shape: null, ratingMin: 0, size: null, date: null, duration: null, dateRange: null, matchMode: 'any' };
+  const base = { kw: '', kwField: 'name', folders: [], tags: [], types: [], shape: null, ratingMin: 0, size: null, date: null, dateType: 'imported', duration: null, dateRange: null, matchMode: 'any' };
   const ruleId = filters._ruleId;
   Object.assign(filters, base, JSON.parse(JSON.stringify(s || {})));
   filters._ruleId = ruleId;
@@ -6788,15 +7785,32 @@ function renderSearchHist() {
     ? list.map(k => `<div class="so-hist-item" data-hist="${esc(k)}"><svg viewBox="0 0 24 24" width="16" height="16" style="flex:0 0 auto;color:var(--text3)"><circle cx="12" cy="12" r="8" stroke="currentColor" stroke-width="1.5" fill="none"/><path d="M12 7.5V12l3 2" stroke="currentColor" stroke-width="1.5" fill="none" stroke-linecap="round"/></svg><span>${esc(k)}</span></div>`).join('')
     : '<div class="so-empty">暂无搜索历史</div>';
 }
+// 手机版搜索页内嵌横排刷选下拉菜单：#filterbarWrap 移入搜索层（搜索范围行下方），关闭时归位
+let fbHome = null, fbHomeNext = null;
+function mountFilterBarInSearch() {
+  const wrap = $('#filterbarWrap');
+  const host = $('.so-hist-head');
+  if (!wrap || !host) return;
+  if (!fbHome) { fbHome = wrap.parentNode; fbHomeNext = wrap.nextSibling; }
+  host.parentNode.insertBefore(wrap, host);
+  wrap.style.display = 'block';
+  refreshChips();
+}
+function unmountFilterBarInSearch() {
+  const wrap = $('#filterbarWrap');
+  if (wrap && fbHome) { wrap.style.display = ''; fbHome.insertBefore(wrap, fbHomeNext); }
+}
 function openMobileSearch() {
   renderSearchHist();
   const inp = $('#soInput');
   if (inp) inp.value = filters.kw || '';
   $$('#soFields .so-field').forEach(b => b.classList.toggle('on', b.dataset.kwf === filters.kwField));
+  mountFilterBarInSearch();   // 搜索点击后显示这排刷选下拉菜单（参考 Pixcall 安卓版搜索页）
   $('#searchOverlay').classList.remove('hidden');
   setTimeout(() => { if (inp) { inp.focus(); inp.select(); } }, 30);
 }
 function closeMobileSearch() {
+  unmountFilterBarInSearch();
   $('#searchOverlay').classList.add('hidden');
   const inp = $('#soInput');
   if (inp) inp.blur();
@@ -7000,6 +8014,7 @@ function bindMobileUI() {
     const b = e.target.closest('[data-kwf]');
     if (!b) return;
     filters.kwField = b.dataset.kwf;
+    syncKwFieldLabel();
     $$('#soFields .so-field').forEach(x => x.classList.toggle('on', x === b));
     onKwChanged();
     renderContent();
@@ -7151,9 +8166,9 @@ function bindEvents() {
   $('#tbSearch').onclick = () => {
     // 手机版：搜索全屏覆盖层（大输入框 + 取消 + 最近搜索历史）
     if (isMobile()) { closePopups(); openMobileSearch(); return; }
-    const box = $('#kwBox');
-    if (box && box.classList.contains('hidden')) toggleKeywordBox();
-    else { $('#kwInput').blur(); box.classList.add('hidden'); }
+    // 搜索框已常驻固定：搜索图标 = 聚焦搜索框
+    const i = $('#kwInput');
+    if (i) { i.focus(); i.select(); }
   };
   $('#tbPlugins').onclick = e => { const r = $('#tbPlugins').getBoundingClientRect(); showCtxMenu(r.right - 8, r.bottom + 6, viewMenuItems()); };
   $('#tbInspector').onclick = () => $('#inspector').classList.toggle('hidden');
@@ -7213,6 +8228,44 @@ function bindEvents() {
     cell._animOn = false;
     const img = cell.querySelector('img.thumb');
     if (img && img.dataset.thumb) img.src = img.dataset.thumb;
+  });
+  // 悬停播放：视频在缩略图内静音循环播放，音频显示波纹动画（原版行为）
+  $('#grid').addEventListener('mouseover', e => {
+    if (isMobile()) return;
+    const cell = e.target.closest('.cell');
+    if (!cell || cell._hoverPlay) return;
+    const f = state.files.find(v => v.id === cell.dataset.id);
+    if (!f) return;
+    const thumbBox = cell.querySelector('.thumb-box');
+    if (!thumbBox) return;
+    if (f.type === 'video') {
+      cell._hoverPlay = true;
+      const v = document.createElement('video');
+      v.className = 'hover-play-video';
+      v.muted = true; v.loop = true; v.autoplay = true; v.playsInline = true;
+      v.src = pvMediaUrl(f);
+      thumbBox.appendChild(v);
+      cell._hoverEl = v;
+    } else if (f.type === 'audio') {
+      cell._hoverPlay = true;
+      const wave = document.createElement('div');
+      wave.className = 'hover-wave-anim';
+      wave.innerHTML = '<span></span><span></span><span></span><span></span><span></span>';
+      thumbBox.appendChild(wave);
+      cell._hoverEl = wave;
+    }
+  });
+  $('#grid').addEventListener('mouseout', e => {
+    const cell = e.target.closest('.cell');
+    if (!cell || !cell._hoverPlay) return;
+    const to = e.relatedTarget && e.relatedTarget.closest ? e.relatedTarget.closest('.cell') : null;
+    if (to === cell) return;
+    cell._hoverPlay = false;
+    if (cell._hoverEl) {
+      if (cell._hoverEl.tagName === 'VIDEO') { try { cell._hoverEl.pause(); } catch {} }
+      cell._hoverEl.remove();
+      cell._hoverEl = null;
+    }
   });
   $('#avatar').onclick = () => openLibManage();
   $('#navBack').onclick = () => navGo(-1);
@@ -7318,6 +8371,39 @@ function bindEvents() {
   }
 
   // 筛选条
+  // 横排刷选菜单支持鼠标左右拖动位置（拖动滚动芯片行；拖动后松开不触发芯片弹层）；
+  // 触摸手势走 overflow-x 原生横滑（此前侧栏手势已放行芯片横滑条内滑动）
+  (() => {
+    const bar = $('#filterbar');
+    if (!bar) return;
+    let dragging = false, moved = false, startX = 0, startLeft = 0, suppress = false;
+    bar.addEventListener('mousedown', e => {
+      if (e.button !== 0) return;
+      dragging = true; moved = false;
+      startX = e.pageX; startLeft = bar.scrollLeft;
+    });
+    window.addEventListener('mousemove', e => {
+      if (!dragging) return;
+      const dx = e.pageX - startX;
+      if (Math.abs(dx) > 4) { moved = true; bar.classList.add('dragging'); }
+      if (moved) bar.scrollLeft = startLeft - dx;
+    });
+    window.addEventListener('mouseup', () => {
+      if (!dragging) return;
+      dragging = false;
+      bar.classList.remove('dragging');
+      if (moved) { suppress = true; setTimeout(() => { suppress = false; }, 250); }
+    });
+    // 触摸横滑后松手同样不触发芯片弹层（浏览器滚动惯性结束前的误点）
+    bar.addEventListener('touchmove', () => { moved = true; }, { passive: true });
+    bar.addEventListener('touchend', () => {
+      if (moved) { suppress = true; setTimeout(() => { suppress = false; }, 250); }
+      moved = false;
+    });
+    bar.addEventListener('click', e => {
+      if (suppress) { e.stopPropagation(); e.preventDefault(); }
+    }, true);
+  })();
   let kwTimer = null;
   $('#kwInput').oninput = e => {
     clearTimeout(kwTimer);
@@ -7336,13 +8422,7 @@ function bindEvents() {
     <div class="fp-item ${filters.kwField === 'filename' ? 'sel' : ''}" data-fv="filename" data-handler="__f.setKwField">文件名</div>
     <div class="fp-item ${filters.kwField === 'tag' ? 'sel' : ''}" data-fv="tag" data-handler="__f.setKwField">标签</div>`);
 
-  // 筛选行首项「关键词」（含搜索输入），与原版筛选行结构一致
-  bindFilterChip($('[data-filter="kw"]'), () => `
-    <div class="fp-label">搜索范围</div>
-    <div class="fp-item ${filters.kwField === 'name' ? 'sel' : ''}" data-fv="name" data-handler="__f.setKwField">关键词</div>
-    <div class="fp-item ${filters.kwField === 'filename' ? 'sel' : ''}" data-fv="filename" data-handler="__f.setKwField">文件名</div>
-    <div class="fp-item ${filters.kwField === 'tag' ? 'sel' : ''}" data-fv="tag" data-handler="__f.setKwField">标签</div>
-    <div class="fp-kw"><input data-kw placeholder="搜索 ..." value="${esc(filters.kw || '')}"></div>`);
+  // （原「关键字」筛选 chip 已删：顶部搜索框内含搜索模式下拉，功能已覆盖）
   bindFilterChip($('[data-filter="folder"]'), () => {
     const folders = state.folders.filter(f => f.id !== 'root');
     return `<div class="fp-label">按文件夹筛选</div>` + folders.map(f =>
@@ -7350,8 +8430,11 @@ function bindEvents() {
   });
   bindTagFilterChip($('[data-filter="tag"]'));
   bindFilterChip($('[data-filter="type"]'), () => {
-    return `<div class="fp-label">按文件类型</div>` + Object.entries(TYPE_LABELS).map(([k, v]) =>
-      `<div class="fp-item ${filters.types.includes(k) ? 'sel' : ''}" data-fv="${k}" data-handler="__f.toggleType">${v}</div>`).join('');
+    // 文件类型按「文件格式」区分（原版口径）：按大类分组列出具体格式，多选
+    return `<div class="fp-label">按文件格式</div>` + visibleTypeFormats().map(g =>
+      `<div class="fp-group"><div class="fp-group-name">${esc(g.label)}</div><div class="fp-fmts">` +
+      g.exts.map(x => `<div class="fp-item fp-fmt ${filters.types.includes(x) ? 'sel' : ''}" data-fv="${x}" data-handler="__f.toggleType">${x.toUpperCase()}</div>`).join('') +
+      `</div></div>`).join('');
   });
   bindFilterChip($('[data-filter="shape"]'), () => {
     return `<div class="fp-label">按形状</div>` + [['square', '正方形'], ['portrait', '竖版'], ['landscape', '横版']].map(([k, v]) =>
@@ -7365,19 +8448,10 @@ function bindEvents() {
     return `<div class="fp-label">按文件大小</div>` + [['tiny', '小于 100 KB'], ['small', '100 KB – 1 MB'], ['medium', '1 – 10 MB'], ['large', '大于 10 MB']].map(([k, v]) =>
       `<div class="fp-item" data-fv="${k}" data-handler="__f.setSize">${v}</div>`).join('');
   });
-  bindFilterChip($('[data-filter="date"]'), () => {
-    const r = filters.dateRange || ['', ''];
-    const fmtD = ts => ts ? new Date(ts).toISOString().slice(0, 10) : '';
-    return `<div class="fp-label">按导入日期</div>` + [[1, '今天'], [7, '最近 7 天'], [30, '最近 30 天'], [90, '最近 90 天']].map(([k, v]) =>
-      `<div class="fp-item ${filters.date === k ? 'sel' : ''}" data-fv="${k}" data-handler="__f.setDate">${v}</div>`).join('')
-      + `<div class="fp-label">自定义日期范围</div>
-      <div class="fp-range" onclick="event.stopPropagation()"><input type="date" id="fpDFrom" value="${fmtD(r[0])}"> – <input type="date" id="fpDTo" value="${fmtD(r[1])}"></div>
-      <div class="fp-item" data-fv="" data-handler="__f.applyDateRange">应用范围</div>`;
-  });
+  bindDateFilterChip($('[data-filter="date"]'));
   bindFilterChip($('[data-filter="duration"]'), () => `<div class="fp-label">按时长（仅音视频）</div>` +
     [['d1', '小于 30 秒'], ['d2', '30 秒 – 1 分钟'], ['d3', '1 – 5 分钟'], ['d4', '大于 5 分钟']].map(([k, v]) =>
       `<div class="fp-item ${filters.duration && JSON.stringify(filters.duration) === JSON.stringify(DURATION_MAP[k]) ? 'sel' : ''}" data-fv="${k}" data-handler="__f.setDuration">${v}</div>`).join(''));
-  bindFilterChip($('[data-filter="sync"]'), () => `<div class="fp-label">云同步为在线服务，暂不复刻</div>`);
 
   $('#btnColorPicker').onclick = e => {
     // 取证（r5-orig-colorpick2-main.png + filters.colors__popup-renderer / colorpicker__color-picker-css）：
@@ -7596,7 +8670,7 @@ function bindEvents() {
         label: '创建', kind: 'primary', onClick: async () => {
           const name = $('#mInput').value.trim();
           if (!name) return true;
-          await api('/boards', 'POST', { name, filters: kw ? { keyword: kw } : {} });
+          await api('/boards', 'POST', { name, filters: kw ? { keyword: kw } : {}, scope: dataScope });
           refresh();
           toast('看板已创建');
         }
@@ -7702,6 +8776,14 @@ function bindEvents() {
   });
   // 双击文件项行为（偏好设置 → 双击文件项）
   function doDblAction(id) {
+    // 网络链接条目（局域网网盘/网盘）：双击只是通过文件连接打开源文件（不复制本地）；预览用回车/右键「打开预览」
+    const lf = currentList.find(x => x.id === id) || state.files.find(x => x.id === id);
+    if (lf && lf.linkPath) {
+      api('/open', 'POST', { id }).then(r => {
+        toast(r && r.ok ? '已通过文件连接打开源文件' : ((r && r.error) || '打开失败'));
+      }).catch(() => toast('打开失败'));
+      return;
+    }
     const act = state.settings.dblAction || 'preview';
     if (act === 'system') return api('/open', 'POST', { id }).catch(() => {});
     if (act === 'detail') {
@@ -7736,6 +8818,9 @@ function bindEvents() {
       base = (e.ctrlKey || e.metaKey || e.shiftKey) ? new Set(sel) : new Set();
       active = true; moved = false;
     });
+    // 拖动期间缓存单元格位置（大网格下每帧全量测位是拖拽掉帧根源）；滚动/松开即失效重建
+    let rectCache = null;
+    host.addEventListener('scroll', () => { rectCache = null; }, { passive: true });
     document.addEventListener('mousemove', e => {
       if (!active) return;
       const x1 = Math.min(start.x, e.clientX), y1 = Math.min(start.y, e.clientY);
@@ -7745,26 +8830,55 @@ function bindEvents() {
       band.style.display = 'block';
       band.style.left = x1 + 'px'; band.style.top = y1 + 'px';
       band.style.width = (x2 - x1) + 'px'; band.style.height = (y2 - y1) + 'px';
+      if (!rectCache) {
+        rectCache = [...grid.querySelectorAll('.cell[data-id]')].map(cell => {
+          const r = cell.getBoundingClientRect();
+          return { cell, id: cell.dataset.id, l: r.left, r: r.right, t: r.top, b: r.bottom };
+        });
+      }
       const next = new Set(base);
-      const cells = grid.querySelectorAll('.cell[data-id]');
-      cells.forEach(cell => {
-        const r = cell.getBoundingClientRect();
-        if (r.left < x2 && r.right > x1 && r.top < y2 && r.bottom > y1) next.add(cell.dataset.id);
-      });
+      for (const rc of rectCache) {
+        const hit = rc.l < x2 && rc.r > x1 && rc.t < y2 && rc.b > y1;
+        const want = hit || base.has(rc.id);
+        if (want) next.add(rc.id);
+        // 仅对选中状态变化的格子切样式（原来每帧全量 toggle 是拖拽掉帧来源之一）
+        if (rc.cell.classList.contains('selected') !== want) rc.cell.classList.toggle('selected', want);
+      }
       sel = next;
-      // 拖动中只切换样式，避免整页重绘打断拖拽
-      cells.forEach(cell => cell.classList.toggle('selected', sel.has(cell.dataset.id)));
       updateSelCount();
     });
     document.addEventListener('mouseup', () => {
       if (!active) return;
       active = false;
+      rectCache = null;
       band.style.display = 'none';
       if (moved) {
         paintSelection();
         syncInspAfterSel();
       }
     });
+  })();
+  // ===== 悬停预取（bundle-preload）：悬停图片单元 350ms 后低优先级预取预览源，双击打开即秒开 =====
+  (function setupHoverPrefetch() {
+    let timer = null, lastId = null;
+    const done = new Set();
+    document.addEventListener('mouseover', e => {
+      if (isMobile()) return;
+      const cell = e.target && e.target.closest && e.target.closest('#grid .cell[data-id]');
+      const id = cell ? cell.dataset.id : null;
+      if (id === lastId) return;
+      lastId = id;
+      clearTimeout(timer);
+      if (!id || done.has(id)) return;
+      timer = setTimeout(() => {
+        const f = state.files.find(x => x.id === id);
+        // 只预取图片（双击打开最常见的场景）；大图/视频原始文件太大不预取，防占带宽
+        if (!f || f.type !== 'image' || f.size > 20 * 1024 * 1024) return;
+        done.add(id);
+        if (done.size > 300) done.clear();
+        fetch(pvMediaUrl(f), { priority: 'low' }).catch(() => {});
+      }, 350);
+    }, { passive: true });
   })();
   // ===== 侧栏 / 信息栏宽度拖拽（持久化 state.settings.sidebarWidth / inspectorWidth）=====
   (function setupResizers() {
@@ -8149,16 +9263,24 @@ function bindEvents() {
   document.addEventListener('drop', async e => {
     e.preventDefault();
     $('#dropMask').classList.add('hidden');
+    // 网络链接拖入（局域网网盘）：dataTransfer 文本里带 UNC / file:// 路径 → 只建连接不复制源文件
+    const pathText = [e.dataTransfer?.getData('text/uri-list'), e.dataTransfer?.getData('text/plain')].filter(Boolean).join('\n');
+    const netPaths = pathText.split(/[\r\n]+/).map(s => s.trim().replace(/^file:\/\/\//i, '\\\\')).filter(s => s && isLocalPath(s));
     const files = [...(e.dataTransfer?.files || [])];
-    if (files.length) await uploadFiles(files);
+    if (netPaths.length && !files.length) { await importNetworkLinks(netPaths); return; }
+    if (files.length) {
+      if (e.altKey) { openLinkImportDialog(null, files.map(f => f.name)); return; }   // Alt+拖放 = 创建网络链接（不复制文件）
+      await uploadFiles(files);
+    }
   });
 
   // 拖到左侧文件夹 / 标签：移动文件到分类
   const dragMoveTo = async (ids, folderId, tagId) => {
     if (roGuard()) return;
     if (folderId) {
-      await api('/batch', 'POST', { ids, action: 'move', value: folderId });
-      toast(`已移动 ${ids.length} 个文件到「${(folderById(folderId) || {}).name || '文件夹'}」`);
+      const r = await api('/batch', 'POST', { ids, action: 'move', value: folderId });
+      const nFail = ((r && r.failed) || []).length;
+      toast(nFail ? `已移动 ${ids.length - nFail} 个文件，${nFail} 个因被占用移动失败，请稍候重试` : `已移动 ${ids.length} 个文件到「${(folderById(folderId) || {}).name || '文件夹'}」`);
     } else if (tagId) {
       const tname = (tagById(tagId) || {}).name || '';
       for (const id of ids) {

@@ -7,7 +7,9 @@
 <!-- 直链分享（/库/文件夹/文件）时页面在深层路径下打开：base + 绝对资源路径保证 CSS/JS/图片始终从根加载 -->
 <base href="/">
 <title>Chui</title>
-<link rel="stylesheet" href="/style.css?v=20261224c">
+<link rel="stylesheet" href="/style.css?v=20261225e">
+<!-- 首屏并行化：与 app.js 下载/解析并行预取全库状态（app.js 启动时直接取用，不重复请求） -->
+<script>window.__statePrefetch = fetch('/api/state').then(r => (r.ok ? r.json() : null)).catch(() => null);</script>
 </head>
 <body>
 <div id="app">
@@ -25,21 +27,22 @@
     </div>
 
     <div class="tbar-mid">
-      <!-- 搜索框默认收起（原版顶栏无常驻输入框），由右侧搜索图标唤出 -->
-      <div id="kwBox" class="hidden">
-        <svg class="kw-ic" viewBox="0 0 24 24" width="14" height="14"><path fill="currentColor" fill-rule="evenodd" clip-rule="evenodd" d="M17 11C17 14.3137 14.3137 17 11 17C7.68629 17 5 14.3137 5 11C5 7.68629 7.68629 5 11 5C14.3137 5 17 7.68629 17 11ZM15.0222 16.7298C13.8842 17.5301 12.497 18 11 18C7.13401 18 4 14.866 4 11C4 7.13401 7.13401 4 11 4C14.866 4 18 7.13401 18 11C18 13.0076 17.1548 14.8178 15.8009 16.0943L18.3535 18.6469C18.5488 18.8422 18.5488 19.1588 18.3535 19.354C18.1583 19.5493 17.8417 19.5493 17.6464 19.354L15.0222 16.7298Z"/></svg>
-        <input type="text" id="kwInput" placeholder="搜索 ...">
-        <button id="kwFieldBtn" title="搜索范围">
-          <svg class="chev" viewBox="0 0 16 16"><path d="M11.2434 6.9996L8 10.2437L4.75663 6.9996" stroke="currentColor" stroke-width="1.3" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>
-        </button>
-        <span class="clear-x" id="kwClear">✕</span>
-      </div>
       <button class="tb-icon" id="navBack" title="后退">
         <svg viewBox="0 0 24 24" width="15" height="15"><path d="M14 18L8 12L14 6" stroke="currentColor" stroke-width="1.6" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>
       </button>
       <button class="tb-icon" id="navFwd" title="前进">
         <svg viewBox="0 0 24 24" width="15" height="15"><path d="M10 18L16 12L10 6" stroke="currentColor" stroke-width="1.6" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>
       </button>
+      <!-- 搜索框：常驻固定在前进按钮右侧（关键词/文件名/标签在框内前方，点击下拉切换搜索模式，默认关键词） -->
+      <div id="kwBox">
+        <button id="kwFieldBtn" title="搜索范围">
+          <span id="kwFieldLabel">关键词</span>
+          <svg class="chev" viewBox="0 0 16 16"><path d="M11.2434 6.9996L8 10.2437L4.75663 6.9996" stroke="currentColor" stroke-width="1.3" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        </button>
+        <svg class="kw-ic" viewBox="0 0 24 24" width="14" height="14"><path fill="currentColor" fill-rule="evenodd" clip-rule="evenodd" d="M17 11C17 14.3137 14.3137 17 11 17C7.68629 17 5 14.3137 5 11C5 7.68629 7.68629 5 11 5C14.3137 5 17 7.68629 17 11ZM15.0222 16.7298C13.8842 17.5301 12.497 18 11 18C7.13401 18 4 14.866 4 11C4 7.13401 7.13401 4 11 4C14.866 4 18 7.13401 18 11C18 13.0076 17.1548 14.8178 15.8009 16.0943L18.3535 18.6469C18.5488 18.8422 18.5488 19.1588 18.3535 19.354C18.1583 19.5493 17.8417 19.5493 17.6464 19.354L15.0222 16.7298Z"/></svg>
+        <input type="text" id="kwInput" placeholder="搜索 ...">
+        <span class="clear-x" id="kwClear">✕</span>
+      </div>
       <!-- 原版顶栏「全部文件 ▾」标题+下拉入口（单标签页时也常驻） -->
       <button class="tb-crumb" id="tbCrumb" title="标签页"><span id="tbCrumbText">全部文件</span><svg class="chev" viewBox="0 0 16 16" width="11" height="11"><path d="M11.2434 6.9996L8 10.2437L4.75663 6.9996" stroke="currentColor" stroke-width="1.3" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
       <div class="zoomr"><input type="range" id="cellZoom" min="78" max="300" value="145" title="缩略图大小"></div>
@@ -73,6 +76,12 @@
     <!-- 侧栏 -->
     <aside id="sidebar">
       <div class="side-scroll">
+        <!-- 数据范围切换：本机 / 局域网 / 网盘——文件、目录、标签、看板按范围互相隔离 -->
+        <div id="scopeBar">
+          <button data-scope="local" class="on">本机</button>
+          <button data-scope="lan">局域网</button>
+          <button data-scope="cloud">网盘</button>
+        </div>
         <div class="favorites">
           <div class="tree-node fav active" data-nav="all">
             <span class="tree-icon"><svg viewBox="0 0 24 24" width="17" height="17"><rect x="4" y="6" width="13" height="14" rx="2" stroke="currentColor" stroke-width="1.5" fill="none"/><path d="M7.5 3.5h9A2.5 2.5 0 0 1 19 6v11.5" stroke="currentColor" stroke-width="1.5" fill="none" stroke-linecap="round"/></svg></span>
@@ -132,9 +141,6 @@
       <!-- 筛选芯片行默认显示（原版默认显示芯片行）；规则行默认隐藏，由顶栏漏斗唤出 -->
       <div id="filterbar">
         <div id="btnColorPicker" class="color-picker-icon" title="按颜色筛选"></div>
-        <div class="f-chip" data-filter="kw">关键字
-          <svg class="chev" viewBox="0 0 16 16"><path d="M11.2434 6.9996L8 10.2437L4.75663 6.9996" stroke="currentColor" stroke-width="1.3" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>
-        </div>
         <div class="f-chip" data-filter="folder">文件夹
           <svg class="chev" viewBox="0 0 16 16"><path d="M11.2434 6.9996L8 10.2437L4.75663 6.9996" stroke="currentColor" stroke-width="1.3" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>
         </div>
@@ -157,9 +163,6 @@
           <svg class="chev" viewBox="0 0 16 16"><path d="M11.2434 6.9996L8 10.2437L4.75663 6.9996" stroke="currentColor" stroke-width="1.3" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>
         </div>
         <div class="f-chip" data-filter="date">日期
-          <svg class="chev" viewBox="0 0 16 16"><path d="M11.2434 6.9996L8 10.2437L4.75663 6.9996" stroke="currentColor" stroke-width="1.3" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>
-        </div>
-        <div class="f-chip" data-filter="sync">同步
           <svg class="chev" viewBox="0 0 16 16"><path d="M11.2434 6.9996L8 10.2437L4.75663 6.9996" stroke="currentColor" stroke-width="1.3" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>
         </div>
         <button id="btnClearFilters">清除条件</button>
@@ -318,7 +321,7 @@
 <div id="taskPanel" class="hidden"></div>
 
   <!-- 拖放遮罩 -->
-  <div id="dropMask" class="hidden"><div class="box">松开鼠标导入文件</div></div>
+  <div id="dropMask" class="hidden"><div class="box">松开鼠标导入文件<span class="drop-sub">按住 Alt 拖放 = 创建网络链接（局域网网盘资源，不复制源文件）</span></div></div>
 
   <div id="toast"></div>
 
@@ -485,7 +488,7 @@
 <input type="file" id="dirPicker" webkitdirectory class="hidden">
 <input type="file" id="camPicker" accept="image/*" capture="environment" class="hidden">
 
-<script src="/app.js?v=20261224c"></script>
+<script src="/app.js?v=20261225e"></script>
 <script>
 /* 页面保护（静默生效，界面不显示任何声明） */
 (function(){

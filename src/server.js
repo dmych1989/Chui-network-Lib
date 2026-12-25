@@ -8,7 +8,7 @@ const crypto = require('crypto');
 const { AsyncLocalStorage } = require('async_hooks');
 const zlib = require('zlib');
 const os = require('os');
-const { exec, spawn } = require('child_process');
+const { exec, spawn, execFileSync } = require('child_process');
 const store = require('./store');              // SQLite 持久层（同原版：.pixcall/database/main.db）
 const TantivyIndex = require('./search');      // tantivy 式倒排索引（.pixcall/index/）
 
@@ -66,6 +66,11 @@ if (config.mcpEnabled === undefined) { config.mcpEnabled = true; saveConfig(); }
 if (config.lanEnabled === undefined) { config.lanEnabled = true; saveConfig(); }
 // HTTP API 服务开关（开发者设置，与 MCP 共用 API Key）
 if (config.apiEnabled === undefined) { config.apiEnabled = true; saveConfig(); }
+// 网盘连接（阿里云盘/蓝奏云盘/百度云盘，参考 CloudDrive）+ 局域网同步配置（同步接口留口）
+if (!Array.isArray(config.cloudDrives)) { config.cloudDrives = []; saveConfig(); }
+if (!config.cloudSync || typeof config.cloudSync !== 'object') { config.cloudSync = { enabled: true, intervalMin: 30 }; saveConfig(); }
+if (!Array.isArray(config.lanRoots)) { config.lanRoots = []; saveConfig(); }
+if (!config.lanSync || typeof config.lanSync !== 'object') { config.lanSync = { enabled: true, intervalMin: 10 }; saveConfig(); }
 
 // 局域网相关工具
 function lanIPs() {
@@ -100,6 +105,60 @@ function maskKey(k) {
   return s.length <= 8 ? '****' : s.slice(0, 4) + '****' + s.slice(-4);
 }
 
+// ===== 网络链接条目（局域网网盘 / 网盘）=====
+// 从局域网网盘拖入资源时【不复制源文件】，只在本地库创建一个连接：条目记录原始网络路径（UNC \\server\share 或映射盘 Z:\），
+// 双击/预览/下载都按原始路径读取源文件；链接条目的目录、标签等数据以 scope 命名空间（'lan'/'cloud'）与本机（'local'）隔离。
+function absPathOf(f) {
+  if (!f) return FILES_DIR;
+  if (f.linkPath) return f.linkPath;
+  return path.join(FILES_DIR, f.path || '');
+}
+function isLinkEntry(f) { return !!(f && f.linkPath); }
+function scopeOf(x) { return (x && x.scope) || 'local'; }
+// 网络/绝对路径判定与归一化（UNC \\server\share\... 或盘符 E:\...；兼容 file:// URI）
+function normFsPath(v) {
+  let s = String(v || '').trim().replace(/^file:\/\//i, '');
+  try { s = decodeURIComponent(s); } catch {}
+  if (/^\/[a-z]:[\\/]/i.test(s)) s = s.slice(1);          // file:///E:/x → E:/x
+  s = s.replace(/\//g, '\\');
+  return s;
+}
+function isNetPath(v) {
+  const s = String(v || '').trim();
+  return /^[\\/]{2}[^\\/]+[\\/][^\\/]/.test(s) || /^[a-z]:[\\/]/i.test(s);
+}
+// 链接/局域网同步源只收「真网络路径」：UNC 恒放行；盘符路径仅网络映射盘放行（DriveType=4）。
+// 本机固定盘（C: 等）一律拒绝——否则会在局域网范围生成「C:」「C:/Users」目录链（用户并未共享这些文件夹）。
+const _driveTypeCache = new Map();   // 盘符大写 → { v: DriveType, t: 查询时间 }
+function queryDriveTypes() {
+  return new Promise(resolve => {
+    exec('powershell -NoProfile -Command "Get-CimInstance Win32_LogicalDisk | ForEach-Object { $_.DeviceID + \'=\' + $_.DriveType }"', { windowsHide: true, timeout: 8000 }, (err, out) => {
+      const map = new Map();
+      if (!err && out) {
+        for (const line of String(out).split(/\r?\n/)) {
+          const m = /^([A-Za-z]):\s*=\s*(\d+)/.exec(line.trim());
+          if (m) map.set(m[1].toUpperCase(), +m[2]);
+        }
+      }
+      resolve(map);
+    });
+  });
+}
+async function isNetworkLinkPath(abs) {
+  const s = String(abs || '');
+  if (/^[\\/]{2}[^\\/]+[\\/][^\\/]/.test(s)) return true;            // UNC \\server\share
+  const m = /^([a-z]):[\\/]/i.exec(s);
+  if (!m) return false;
+  const key = m[1].toUpperCase();
+  const hit = _driveTypeCache.get(key);
+  if (!hit || Date.now() - hit.t > 10 * 60 * 1000) {
+    const map = await queryDriveTypes();
+    for (const [k, v] of map) _driveTypeCache.set(k, { v, t: Date.now() });
+  }
+  const cur = _driveTypeCache.get(key);
+  return !!cur && cur.v === 4;                                      // 4 = 网络映射盘
+}
+
 // 共享：主机对单个文件/文件夹点击共享（文件夹含子树）；局域网用户对共享项可编辑保存（文本内容），删除始终禁止
 function fileLanEditable(f) {
   if (!f) return false;
@@ -132,8 +191,11 @@ function sweepMissingFiles() {
   const alive = [];
   for (const f of state.files) {
     if (f.trashed) { alive.push(f); continue; }
+    // 链接条目（局域网/网盘）：网络可能临时离线，绝不能按「文件缺失」清掉连接
+    if (isLinkEntry(f)) { alive.push(f); continue; }
     let ok = true;
-    try { ok = fs.existsSync(path.join(FILES_DIR, f.path)); } catch {}
+    try { ok = fs.existsSync(absPathOf(f)); } catch {}
+    if (!ok && hitPendingRename(absPathOf(f))) { _missingSince.delete('f:' + f.id); alive.push(f); continue; }   // 后台改名分叉期不算缺失
     const key = 'f:' + f.id;
     if (ok) { _missingSince.delete(key); alive.push(f); continue; }
     const t0 = _missingSince.get(key);
@@ -144,7 +206,7 @@ function sweepMissingFiles() {
     try { fs.unlinkSync(path.join(THUMBS_DIR, f.id + '.webp')); } catch {}
   }
   if (changed) state.files = alive;
-  if (changed) saveState();
+  if (changed) { pruneAutoFolders(); saveState(); }
   // 文件夹的增删改【不再由这里清】：磁盘目录树以 syncStandardLib 的镜像对账为准。
   // 过去这里按「名字链路径」判存活、缺失 8 秒就删文件夹条目并连坐删子孙与归属文件——
   // 而 fs.watch 对深层目录的移动/改名经常漏事件，对账没跑就把索引误删（"拖动/改名后文件夹消失"的根因）。
@@ -173,7 +235,7 @@ const DEFAULT_STATE = {
       tasks: { tag: { model: '' }, describe: { model: '' }, name: { model: '' }, rename: { model: '' }, analyze: { model: '' }, text: { model: '' } },
       prompts: { tag: '', rename: '', describe: '', vision: '' }, autoNew: true, autoHistory: false
     },
-    plugins: { image: true, video: true, pdf: true, text: true, eagle: true, model3d: true, audio: true, docx: true, palette: true },
+    plugins: { image: true, video: true, pdf: true, text: true, eagle: true, model3d: true, audio: true, docx: true, palette: true, archiveview: true },
     pluginStore: [
       { id: 'model3d', name: '3D模型预览', version: '0.2.2', icon: '🧊', group: '预览插件', desc: '在预览窗口中旋转查看 OBJ、STL、PLY 等 3D 模型文件', installed: true, enabled: true, official: true },
       { id: 'audio', name: '音频播放器', version: '0.2.7', icon: '🎵', group: '预览插件', desc: '预览 MP3、WAV、FLAC 等音频文件，支持播放 / 暂停 / 进度拖动', installed: true, enabled: true, official: true },
@@ -181,6 +243,7 @@ const DEFAULT_STATE = {
       { id: 'palette', name: '色彩面板', version: '0.1.2', icon: '🎨', group: '检查器插件', desc: '在检查器里显示图片主色和色板，点击色块可按主色搜索相似素材', installed: true, enabled: true, official: true },
       { id: 'eagle', name: 'Eagle库导入', version: '0.1.0', icon: '🦅', group: '其它插件', desc: '把 Eagle 素材库整体导入资料库（保留名称和标签）', installed: true, enabled: true, official: true },
       { id: 'image', name: '图片查看', version: '0.2.0', icon: '🖼', group: '软件内置', desc: '预览 JPG、PNG、GIF、WebP 等图片文件', installed: true, enabled: true, official: true },
+      { id: 'archiveview', name: '压缩包查看', version: '0.1.0', icon: '🗜', group: '预览插件', desc: '网页内直接浏览 ZIP、7Z、RAR、TAR、GZ 等压缩包的目录与文件，支持子文件预览/下载和解压到指定路径（全程不落盘解压）', installed: true, enabled: true, official: true },
       { id: 'video', name: '视频播放', version: '0.2.0', icon: '🎬', group: '软件内置', desc: '播放 MP4、MOV、MKV、WebM 等视频文件', installed: true, enabled: true, official: true },
       { id: 'pdf', name: 'PDF查看', version: '0.2.0', icon: '📕', group: '软件内置', desc: '预览 PDF 文档', installed: true, enabled: true, official: true },
       { id: 'text', name: '文本查看', version: '0.2.0', icon: '📝', group: '软件内置', desc: '预览 TXT、MD、代码等文本文件', installed: true, enabled: true, official: true },
@@ -294,8 +357,10 @@ async function runBatches(items, job, handler, batchSize) {
     throw e;
   }
 }
-// 提取 Windows 系统默认文件类型图标（外壳图标）→ PNG
-// 优先 IShellItemImageFactory 取 256px 大图标（网页「大图标」展示需要高分辨率），失败回退 ExtractAssociatedIcon
+// 提取 Windows 系统默认文件类型图标（外壳图标）→ PNG（白底、无黑边）
+// 优先 IShellItemImageFactory 取 256px 大图标（网页「大图标」展示需要高分辨率），失败回退 ExtractAssociatedIcon。
+// 关键：GDI+ Image.FromHbitmap 会丢掉 HBITMAP 的 alpha 通道（透明区变不透明黑）→ 图标一圈黑框/黑底，
+// 必须走 GetDIBits 取预乘 BGRA 位图，手工把透明区合成到白底（out = c + (255-a)）再存 PNG。
 function extractShellIcon(srcPath, outPath) {
   return new Promise(resolve => {
     try {
@@ -303,13 +368,22 @@ function extractShellIcon(srcPath, outPath) {
       const q = s => String(s).replace(/'/g, "''");
       const script = [
         'Add-Type -AssemblyName System.Drawing',
-        'Add-Type -TypeDefinition @"',
+        'Add-Type -ReferencedAssemblies System.Drawing -TypeDefinition @"',
         'using System; using System.Runtime.InteropServices;',
         'public class IcSh {',
         '  [StructLayout(LayoutKind.Sequential)] public struct SIZE { public int cx; public int cy; }',
         '  delegate int GD(IntPtr t, SIZE s, uint f, out IntPtr h);',
         '  [DllImport("shell32.dll", CharSet=CharSet.Unicode, PreserveSig=false)] static extern void SHCreateItemFromParsingName(string p, IntPtr b, [In] ref Guid r, out IntPtr o);',
         '  [DllImport("ole32.dll")] public static extern int CoInitializeEx(IntPtr p, uint c);',
+        '  [StructLayout(LayoutKind.Sequential)] struct BITMAP { public int bmType; public int bmWidth; public int bmHeight; public int bmWidthBytes; public short bmPlanes; public short bmBitsPixel; public IntPtr bmBits; }',
+        '  [StructLayout(LayoutKind.Sequential)] struct BIH { public uint biSize; public int biWidth; public int biHeight; public ushort biPlanes; public ushort biBitsPixel; public uint biCompression; public uint biSizeImage; public int biXPels; public int biYPels; public uint biClrUsed; public uint biClrImportant; }',
+        '  [StructLayout(LayoutKind.Sequential)] struct ICONINFO { public bool fIcon; public uint xHotspot; public uint yHotspot; public IntPtr hbmMask; public IntPtr hbmColor; }',
+        '  [DllImport("gdi32.dll")] static extern int GetObject(IntPtr h, int n, out BITMAP b);',
+        '  [DllImport("gdi32.dll")] static extern int GetDIBits(IntPtr hdc, IntPtr hbmp, uint uStartScan, uint cScanLines, byte[] lpvBits, ref BIH bmi, uint uUsage);',
+        '  [DllImport("gdi32.dll")] static extern int DeleteObject(IntPtr h);',
+        '  [DllImport("user32.dll")] static extern IntPtr GetDC(IntPtr h);',
+        '  [DllImport("user32.dll")] static extern int ReleaseDC(IntPtr h, IntPtr dc);',
+        '  [DllImport("user32.dll")] static extern bool GetIconInfo(IntPtr hIcon, out ICONINFO ii);',
         '  public static IntPtr Get(string p, int w, int h, uint f) {',
         '    CoInitializeEx(IntPtr.Zero, 2);',
         '    Guid i1 = new Guid("43826d1e-e718-42ee-bc55-a1e261c37bfe"); IntPtr it;',
@@ -320,15 +394,55 @@ function extractShellIcon(srcPath, outPath) {
         '    var d = (GD)Marshal.GetDelegateForFunctionPointer(fp, typeof(GD)); IntPtr hb;',
         '    hr = d(fa, new SIZE { cx = w, cy = h }, f, out hb); Marshal.Release(fa); Marshal.Release(it);',
         '    return hr < 0 ? IntPtr.Zero : hb;',
+        '  }',
+        // HBITMAP（预乘 BGRA）→ 合成白底 → 存 PNG：GetDIBits 取位（正高度=自下而上，复制时逐行翻转），
+        // out = 预乘分量 + (255-a) 直接落到白底，输出不透明（原版图标不透明无黑边）
+        '  static bool SaveFlatFromBmp(IntPtr hbmp, string outPath) {',
+        '    BITMAP bm; if (GetObject(hbmp, Marshal.SizeOf(typeof(BITMAP)), out bm) == 0) return false;',
+        '    int W = bm.bmWidth, H = Math.Abs(bm.bmHeight);',
+        '    if (W <= 0 || H <= 0) return false;',
+        '    var raw = new byte[W * H * 4];',
+        '    var bi = new BIH { biSize = 40, biWidth = W, biHeight = H, biPlanes = 1, biBitsPixel = 32 };',
+        '    IntPtr dc = GetDC(IntPtr.Zero);',
+        '    int got = GetDIBits(dc, hbmp, 0, (uint)H, raw, ref bi, 0);',
+        '    ReleaseDC(IntPtr.Zero, dc);',
+        '    if (got == 0) return false;',
+        '    var flat = new byte[W * H * 4];',
+        '    int stride = W * 4;',
+        '    for (int y = 0; y < H; y++) {',
+        '      int src = (H - 1 - y) * stride, dst = y * stride;',
+        '      for (int x = 0; x < W; x++) {',
+        '        int si = src + x * 4, di = dst + x * 4;',
+        '        int a = raw[si + 3], add = 255 - a;',
+        '        int b = raw[si] + add, g = raw[si + 1] + add, r = raw[si + 2] + add;',
+        '        flat[di] = (byte)(b > 255 ? 255 : b);',
+        '        flat[di + 1] = (byte)(g > 255 ? 255 : g);',
+        '        flat[di + 2] = (byte)(r > 255 ? 255 : r);',
+        '        flat[di + 3] = 255;',
+        '      }',
+        '    }',
+        '    using (var bmp = new System.Drawing.Bitmap(W, H, System.Drawing.Imaging.PixelFormat.Format32bppArgb)) {',
+        '      var rc = new System.Drawing.Rectangle(0, 0, W, H);',
+        '      var data = bmp.LockBits(rc, System.Drawing.Imaging.ImageLockMode.WriteOnly, System.Drawing.Imaging.PixelFormat.Format32bppArgb);',
+        '      try { Marshal.Copy(flat, 0, data.Scan0, flat.Length); } finally { bmp.UnlockBits(data); }',
+        '      bmp.Save(outPath, System.Drawing.Imaging.ImageFormat.Png);',
+        '    }',
+        '    return true;',
+        '  }',
+        '  public static bool SaveFlat(IntPtr hbmp, string outPath) {',
+        '    try { return SaveFlatFromBmp(hbmp, outPath); } finally { DeleteObject(hbmp); }',
+        '  }',
+        '  public static bool SaveFlatIcon(IntPtr hIcon, string outPath) {',
+        '    ICONINFO ii; if (!GetIconInfo(hIcon, out ii)) return false;',
+        '    try { return ii.hbmColor != IntPtr.Zero && SaveFlatFromBmp(ii.hbmColor, outPath); }',
+        '    finally { if (ii.hbmColor != IntPtr.Zero) DeleteObject(ii.hbmColor); if (ii.hbmMask != IntPtr.Zero) DeleteObject(ii.hbmMask); }',
         '  } }',
         '"@',
         `$h = [IcSh]::Get('${q(srcPath)}', 256, 256, 0)`,   // 0 = 默认（取最佳图标/缩略图，最大 256px）
-        'if ($h -ne [IntPtr]::Zero) { $b = [System.Drawing.Image]::FromHbitmap($h) } else {',
+        'if ($h -ne [IntPtr]::Zero) { if ([IcSh]::SaveFlat($h, \'' + q(outPath) + '\')) { Write-Output \'OK\'; exit 0 } }',
         `  $i = [System.Drawing.Icon]::ExtractAssociatedIcon('${q(srcPath)}')`,
-        '  if (-not $i) { exit 1 }; $b = $i.ToBitmap(); $i.Dispose() }',
-        `  $b.Save('${q(outPath)}', [System.Drawing.Imaging.ImageFormat]::Png)`,
-        '  $b.Dispose()',
-        "  Write-Output 'OK'"
+        '  if (-not $i) { exit 1 }',
+        `  if ([IcSh]::SaveFlatIcon($i.Handle, '${q(outPath)}')) { Write-Output 'OK' }`
       ].join('\n');
       const child = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], { windowsHide: true });
       let out = '';
@@ -558,6 +672,141 @@ function siblingFolderName(parentId, name, excludeId) {
     out = `(${n++}) ` + name;
   }
   return out;
+}
+// 磁盘改名带重试：Windows 上瞬时占用（缩略图生成/杀毒扫描/索引服务）会让 rename 报 EPERM/EBUSY，稍候重试即可过。
+// 重试前先 freeTreeHandles 释放本进程句柄（缩略图 sharp/ffmpeg 读源文件是「Node.js 占用」主因），并放大重试窗口
+async function renameWithRetry(src, dest, tries = 8) {
+  await freeTreeHandles(src);
+  let last;
+  for (let i = 0; i < tries; i++) {
+    try { fs.renameSync(src, dest); return; } catch (e) {
+      last = e;
+      if (e.code !== 'EPERM' && e.code !== 'EBUSY') throw e;
+      await new Promise(r => setTimeout(r, 200 * (i + 1)));   // 200/400/600ms 退避
+    }
+  }
+  throw last;
+}
+// ===== 后台改名队列 =====
+// 磁盘 rename 被瞬时占用（杀毒/索引/预览缩略图）卡住时不再报错打断用户：索引立即提交新名字，
+// 磁盘改名进后台队列持续重试到成功（持久化到 state，重启后继续），从根本上消灭「移动/改名失败：被占用」报错
+const pendingRenames = [];
+let _renameWorkerBusy = false;
+function enqueueRename(src, dest) {
+  if (pendingRenames.some(x => x.dest === dest)) return;
+  pendingRenames.push({ src, dest });
+  if (state) state.pendingRenames = pendingRenames;
+  saveState();
+}
+// 后台改名进行中的磁盘路径（源/目标及其子树）：磁盘对账/缺失清扫一律跳过——
+// 索引已提交新名字、磁盘还在旧名字的短暂分叉期不能被误判为「文件消失」清掉
+function hitPendingRename(abs) {
+  const k = path.normalize(String(abs || '')).toLowerCase();
+  if (!k) return false;
+  return pendingRenames.some(it => {
+    const s = path.normalize(it.src).toLowerCase(), d = path.normalize(it.dest).toLowerCase();
+    return k === s || k === d || k.startsWith(s + path.sep) || k.startsWith(d + path.sep);
+  });
+}
+setInterval(async () => {
+  if (_renameWorkerBusy || !pendingRenames.length) return;
+  _renameWorkerBusy = true;
+  try {
+    for (const it of [...pendingRenames]) {
+      const done = () => { const i = pendingRenames.indexOf(it); if (i >= 0) pendingRenames.splice(i, 1); };
+      if (fs.existsSync(it.dest)) { done(); continue; }        // 目标已到位（外部已完成）
+      if (!fs.existsSync(it.src)) { done(); continue; }        // 源已不在（外部已处理），不再纠缠
+      await freeTreeHandles(it.src);
+      try { fs.renameSync(it.src, it.dest); done(); } catch {}
+    }
+    if (state) state.pendingRenames = pendingRenames;
+    saveState();
+  } finally { _renameWorkerBusy = false; }
+}, 3000);
+
+// ====== 文件占用检测与解除 ======
+// 快速检查文件是否被占用（能否以读写方式打开）
+function isFileLocked(filePath) {
+  try {
+    const fd = fs.openSync(filePath, 'r+');
+    fs.closeSync(fd);
+    return false;
+  } catch { return true; }
+}
+// Windows Restart Manager API（PowerShell 内联 C# P/Invoke）：查出占用指定文件的进程列表
+// 返回 [{pid, name}] / []（未被占用） / null（查询失败）
+const RM_LOCK_SCRIPT = `Add-Type -TypeDefinition @'
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+public class RmLock {
+    [StructLayout(LayoutKind.Sequential)]
+    public struct UP { public int id; public System.Runtime.InteropServices.ComTypes.FILETIME t; }
+    [StructLayout(LayoutKind.Sequential, CharSet=CharSet.Unicode)]
+    public struct PI {
+        public UP p;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst=256)] public string app;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst=64)] public string svc;
+        public int type; public uint status; public uint sess;
+        [MarshalAs(UnmanagedType.Bool)] public bool restart;
+    }
+    [DllImport("rstrtmgr.dll", CharSet=CharSet.Unicode)]
+    static extern int RmRegisterResources(uint h, uint nf, string[] ff, uint na, UP[] aa, uint ns, string[] ss);
+    [DllImport("rstrtmgr.dll", CharSet=CharSet.Auto)]
+    static extern int RmStartSession(out uint h, int f, string k);
+    [DllImport("rstrtmgr.dll")]
+    static extern int RmEndSession(uint h);
+    [DllImport("rstrtmgr.dll")]
+    static extern int RmGetList(uint h, out uint n, ref uint c, PI[] i, ref uint r);
+    public static string Go(string path) {
+        uint h;
+        if (RmStartSession(out h, 0, Guid.NewGuid().ToString()) != 0) return "ERR:start";
+        try {
+            if (RmRegisterResources(h, 1, new[]{path}, 0, null, 0, null) != 0) return "ERR:reg";
+            uint n = 0, c = 0, r = 0;
+            int res = RmGetList(h, out n, ref c, null, ref r);
+            if (res == 0) return "NONE";
+            if (res != 234) return "ERR:" + res;
+            var i = new PI[n]; c = n;
+            RmGetList(h, out n, ref c, i, ref r);
+            var o = new List<string>();
+            for (int j = 0; j < c; j++) o.Add(i[j].p.id + "|" + i[j].app);
+            return string.Join("\\n", o.ToArray());
+        } finally { RmEndSession(h); }
+    }
+}
+'@
+[RmLock]::Go('__PATH__')`;
+function getLockingProcesses(filePath) {
+  return new Promise(resolve => {
+    const escaped = String(filePath).replace(/'/g, "''");
+    const script = RM_LOCK_SCRIPT.replace('__PATH__', escaped);
+    const child = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], { windowsHide: true });
+    let out = '';
+    let done = false;
+    child.stdout.on('data', d => out += d);
+    child.on('error', () => { if (!done) { done = true; resolve(null); } });
+    child.on('close', () => {
+      if (done) return;
+      done = true;
+      const lines = out.trim().split(/[\r\n]+/).filter(l => l.trim());
+      if (!lines.length) return resolve(null);
+      if (lines[0] === 'NONE') return resolve([]);
+      if (lines[0].startsWith('ERR')) return resolve(null);
+      const procs = lines.map(l => {
+        const idx = l.indexOf('|');
+        return { pid: parseInt(l.slice(0, idx)), name: (l.slice(idx + 1) || '未知进程').trim() };
+      }).filter(x => !isNaN(x.pid));
+      resolve(procs);
+    });
+    setTimeout(() => { if (!done) { done = true; try { child.kill(); } catch {} resolve(null); } }, 15000);
+  });
+}
+// 强制结束进程（Windows taskkill，兜底 Node process.kill）
+function killProcess(pid) {
+  return new Promise(resolve => {
+    exec(`taskkill /PID ${pid} /F`, { windowsHide: true }, () => resolve());
+  });
 }
 
 // ---------- 旧版扁平布局 → 原版标准库一次性安全迁移 ----------
@@ -833,7 +1082,7 @@ function loadLibraryBody(id, dirOverride) {
     if (!cur || sameAsOld) state.settings.ignoreRules = [...DEFAULT_IGNORE_RULES];
     state.settings._ignoreMigrated = true;
   }
-  for (const k of ['model3d', 'audio', 'docx', 'palette']) if (!(k in state.settings.plugins)) state.settings.plugins[k] = true;
+  for (const k of ['model3d', 'audio', 'docx', 'palette', 'archiveview']) if (!(k in state.settings.plugins)) state.settings.plugins[k] = true;
   if (!Array.isArray(state.settings.pluginStore) || !state.settings.pluginStore.length) state.settings.pluginStore = JSON.parse(JSON.stringify(DEFAULT_STATE.settings.pluginStore));
   else {
     // 合并新内置插件（保留用户已有的启用/安装状态）
@@ -867,6 +1116,15 @@ function loadLibraryBody(id, dirOverride) {
     for (const t of state.tags) if (oldTgIds.has(t.groupId) || !state.tagGroups.some(g => g.id === t.groupId)) t.groupId = 'tg-none';
   }
   if (!state.tagGroups.some(g => g.id === 'tg-none')) state.tagGroups.unshift({ id: 'tg-none', name: '未分类', color: '#888888', order: -1 });
+  // 启动自愈：回收空壳自动目录链（历史中断残留的「C:」等盘符目录链空壳在此兜底清掉）
+  try { if (pruneAutoFolders()) saveState(true); } catch (e) { console.error('[prune]', e.message); }
+  // 恢复后台改名队列：上次被占用卡住的磁盘改名，重启后继续重试到落位
+  try {
+    if (Array.isArray(state.pendingRenames)) {
+      pendingRenames.length = 0;
+      for (const it of state.pendingRenames) if (it && it.src && it.dest) pendingRenames.push({ src: it.src, dest: it.dest });
+    }
+  } catch (e) { console.error('[rename-queue]', e.message); }
   // 标准库：与磁盘真实文件树保持同步（补索引新文件、清理消失文件、建齐文件夹链）
   if (LIB_MODE === 'standard') { syncStandardLib().catch(e => console.error('[sync]', e.message)); }
   // 文件夹排序字段：旧数据无 order 时按创建序补齐（同级 order=0..n，拖动换序后持久化）
@@ -892,7 +1150,8 @@ function loadLibraryBody(id, dirOverride) {
 }
 
 // ---------- 标准库磁盘同步（原版素材保存逻辑：素材是库文件夹里的真实文件，元数据存 .pixcall） ----------
-const IGNORE_RE = /(^|[\\/])(\.[^\\/]*|node_modules)([\\/]|$)|^~\$|(\.backup|\.bak|\.swp|\.temp|\.tmp|\.undo)$/i;
+// _ 前缀只忽略单下划线（_cache/_temp 等），双下划线（__tmp_ 测试夹具等）不忽略
+const IGNORE_RE = /(^|[\\/])(\.[^\\/]*|_(?!_)[^\\/]*|node_modules)([\\/]|$)|^~\$|(\.backup|\.bak|\.swp|\.temp|\.tmp|\.undo)$/i;
 // 默认忽略规则（对应原版「恢复默认规则」）：原有默认 + 用户指定的开发/工程伴随文件
 // （*.pdb 在用户清单里重复出现已去重；*.bak 与原默认重复已合并）
 const DEFAULT_IGNORE_RULES = [
@@ -929,7 +1188,7 @@ function syncStandardLib(silent) {
     try {
     const userIgnore = userIgnoreFn();
     const known = new Map();                       // rel(path.sep) → file 条目
-    for (const f of state.files) if (!f.trashed) known.set(path.normalize(f.path), f);
+    for (const f of state.files) if (!f.trashed && !isLinkEntry(f)) known.set(path.normalize(f.path), f);   // 链接条目不参与磁盘对账（网络可能离线）
     const seen = new Set();
     // 文件夹链 → folderId（缺则补建，参考原版：磁盘文件夹树即库文件夹树）
     const chainMemo = new Map();
@@ -943,7 +1202,8 @@ function syncStandardLib(silent) {
         cur = state.folders.find(x => x.parentId === parentId && x.name === name && !x.trashed);
         if (!cur) {
           // 认领：资源管理器里移动过的同名文件夹（名同、父不同）复用原条目——保住 id/图标/排序/封面与子文件归属
-          cur = state.folders.find(x => x.name === name && !x.trashed && !seenFolderIds.has(x.id));
+          // 只在本机（local）命名空间内认领：局域网/网盘文件夹与本机目录树完全隔离
+          cur = state.folders.find(x => x.name === name && !x.trashed && !seenFolderIds.has(x.id) && scopeOf(x) === 'local');
           if (cur) cur.parentId = parentId;
         }
         if (!cur) {
@@ -970,6 +1230,7 @@ function syncStandardLib(silent) {
       for (const e of entries) {
         if (IGNORE_RE.test(e.name) || userIgnore(e.name)) continue;
         const abs2 = path.join(abs, e.name);
+        if (hitPendingRename(abs2)) continue;   // 后台改名队列进行中的旧/新路径：等落位后再对账，避免重复登记/误删
         if (e.isDirectory()) { folderIdOfChain(chain.concat(e.name)); stack.push([abs2, chain.concat(e.name)]); continue; }
         if (!e.isFile()) continue;
         const rel = path.join(...chain, e.name);
@@ -1021,6 +1282,7 @@ function syncStandardLib(silent) {
     let removed = 0;
     for (const f of vanished) {
       if (movedSet.has(f)) continue;
+      if (hitPendingRename(absPathOf(f))) continue;   // 后台改名分叉期：磁盘还在旧路径，不是真删除
       state.files = state.files.filter(x => x.id !== f.id);
       removed++;
       try { fs.rmSync(path.join(THUMBS_DIR, f.id + '.webp'), { force: true }); } catch {}
@@ -1029,6 +1291,10 @@ function syncStandardLib(silent) {
     // 扫描中途被改名会产生「幽灵条目」抢占 seen 名额，这里保住真条目，避免误删刚移动/改名的文件夹
     const staleFolders = state.folders.filter(x => {
       if (x.id === 'root' || x.trashed || seenFolderIds.has(x.id)) return false;
+      if (scopeOf(x) !== 'local') return false;   // 局域网/网盘文件夹（scope 隔离）不受本机磁盘对账管辖
+      if (hitPendingRename(path.join(FILES_DIR, folderRelPath(x.id)))) return false;   // 后台改名分叉期不删
+      // 被忽略规则命中的文件夹（如 _ 前缀）：即使磁盘存在也移除——否则留幽灵空文件夹
+      if (IGNORE_RE.test(x.name) || userIgnore(x.name)) return true;
       try { if (fs.existsSync(path.join(FILES_DIR, folderRelPath(x.id)))) return false; } catch {}
       return true;
     });
@@ -1216,12 +1482,13 @@ function topTrashedAncestor(folderId) {
 // 单文件 → 废纸篓（按原相对路径落位，保留原名）
 async function trashFileOnDisk(f) {
   if (LIB_MODE !== 'standard' || !TRASH_DIR) return;
+  if (isLinkEntry(f)) return;   // 链接条目只做索引层回收，源文件在网盘/局域网上原地不动
   try {
     let dest = safeInside(TRASH_DIR, f.path);
     if (!dest) return;
     if (fs.existsSync(dest)) dest = path.join(path.dirname(dest), uniqName(path.dirname(dest), path.basename(f.path)));
     fs.mkdirSync(path.dirname(dest), { recursive: true });
-    const src = path.join(FILES_DIR, f.path);
+    const src = absPathOf(f);
     try { await fsp.rename(src, dest); }
     catch { await fsp.copyFile(src, dest).catch(() => {}); await fsp.unlink(src).catch(() => {}); }
     f.trashPath = path.relative(LIB_DIR, dest);
@@ -1232,7 +1499,7 @@ async function trashFolderOnDisk(f) {
   const ids = folderTreeIds(f.id);
   const rel = folderRelPath(f.id);
   const now = Date.now();
-  if (LIB_MODE === 'standard' && TRASH_DIR && rel) {
+  if (LIB_MODE === 'standard' && TRASH_DIR && rel && scopeOf(f) === 'local') {   // 网络命名空间文件夹：只做索引层回收，不动磁盘
     try {
       let dest = safeInside(TRASH_DIR, rel);
       const src = path.join(FILES_DIR, rel);
@@ -1259,7 +1526,7 @@ async function trashFolderOnDisk(f) {
 }
 // 单文件恢复（不含整树语义）
 async function restoreFileOnDiskSingle(f) {
-  if (LIB_MODE !== 'standard' || !f.trashPath) return;
+  if (LIB_MODE !== 'standard' || !f.trashPath || isLinkEntry(f)) return;
   try {
     const src = safeInside(LIB_DIR, f.trashPath);
     const relDir = folderRelPath(f.folderId);
@@ -1285,7 +1552,7 @@ async function restoreFolderOnDisk(f) {
   const top = topTrashedAncestor(f.parentId) || f;
   const ids = folderTreeIds(top.id);
   const oldRel = folderRelPath(top.id);
-  if (LIB_MODE === 'standard' && top.trashPath) {
+  if (LIB_MODE === 'standard' && top.trashPath && scopeOf(top) === 'local') {
     try {
       const src = safeInside(LIB_DIR, top.trashPath);
       let dest = safeInside(FILES_DIR, oldRel);
@@ -1326,6 +1593,12 @@ async function restoreFileOnDisk(f) {
 }
 async function purgeFileOnDisk(f) {
   let p = null;
+  if (isLinkEntry(f)) {
+    // 链接条目：只清本地缩略图缓存，绝不动网盘/局域网上的源文件
+    await fsp.unlink(path.join(THUMBS_DIR, f.id + '.webp')).catch(() => {});
+    await fsp.unlink(path.join(PREVIEWS_DIR, f.id + '.webp')).catch(() => {});
+    return;
+  }
   if (LIB_MODE === 'standard') {
     if (f.trashPath) p = safeInside(LIB_DIR, f.trashPath);
     else if (f.trashed) {
@@ -1333,7 +1606,7 @@ async function purgeFileOnDisk(f) {
       if (top && top.trashPath) p = safeInside(path.join(LIB_DIR, top.trashPath), path.relative(folderRelPath(top.id), f.path));
     } else p = safeInside(FILES_DIR, f.path);
   } else {
-    p = path.join(FILES_DIR, f.path);
+    p = absPathOf(f);
   }
   if (p) await fsp.rm(p, { recursive: true, force: true }).catch(() => {});
   await fsp.unlink(path.join(THUMBS_DIR, f.id + '.webp')).catch(() => {});
@@ -1347,40 +1620,67 @@ function purgeFolderOnDisk(f) {
 }
 // 移动文件到目标文件夹（标准库：真实文件随文件夹树移动；重名加 `(n) `）
 async function moveFileToFolder(f, folderId) {
-  if (LIB_MODE !== 'standard') { f.folderId = folderId || 'root'; return; }
+  // 链接条目：移动只改分类归属（索引层），源文件在网盘/局域网上原地不动
+  if (LIB_MODE !== 'standard' || isLinkEntry(f)) { f.folderId = folderId || 'root'; return true; }
   try {
     const relDir = folderRelPath(folderId);
     let name = path.basename(f.path);
     let dest = safeInside(FILES_DIR, path.join(relDir, name));
-    const src = path.join(FILES_DIR, f.path);
+    const src = absPathOf(f);
     if (dest && path.normalize(dest) !== path.normalize(src)) {
       if (fs.existsSync(dest)) {
         name = uniqName(path.dirname(dest), name);
         dest = path.join(path.dirname(dest), name);
-        f.name = name;
-        f.ext = (path.extname(name).slice(1) || '').toLowerCase();
-        f.type = typeOf(f.ext);
       }
       fs.mkdirSync(path.dirname(dest), { recursive: true });
-      try { await fsp.rename(src, dest); }
-      catch { await fsp.copyFile(src, dest).catch(() => {}); await fsp.unlink(src).catch(() => {}); }
+      try { await renameWithRetry(src, dest); }
+      catch {
+        // rename 被占用：复制+删除兜底；删除带重试，删不掉也算失败
+        try {
+          await fsp.copyFile(src, dest);
+          for (let i = 0; i < 4; i++) {
+            try { await fsp.unlink(src); break; } catch (e) {
+              if (i === 3) throw e;
+              await new Promise(r => setTimeout(r, 200 * (i + 1)));
+            }
+          }
+        } catch {}
+      }
+      // 旧文件还在原处 = 移动整体失败：清掉半途回到"什么都没发生"，索引不动——绝不留双份/分叉
+      if (fs.existsSync(src)) {
+        await fsp.unlink(dest).catch(() => {});
+        return false;
+      }
+      // 磁盘已就位：此刻才提交名字/路径（消歧名也此刻落索引）
+      f.name = path.basename(dest);
+      f.ext = (path.extname(f.name).slice(1) || '').toLowerCase();
+      f.type = typeOf(f.ext);
       f.path = path.relative(FILES_DIR, dest);
     }
   } catch {}
   f.folderId = folderId || 'root';
+  return true;
 }
 
 function uid() { return crypto.randomBytes(6).toString('hex'); }
 
 // 磁盘改名（限定库内；重名加 (n) 前缀；非法字符替换）——AI 命名 / 标签后缀联动共用
 async function renameEntryOnDisk(f, newName, resetNameTags) {
+  if (isLinkEntry(f)) {
+    // 链接条目：只改本地连接的显示名（源文件名以网盘/局域网上的为准，不动源文件）
+    f.name = String(newName).replace(/[\\/:*?"<>|]/g, '_');
+    f.ext = (path.extname(f.name).slice(1) || '').toLowerCase();
+    f.type = typeOf(f.ext);
+    if (resetNameTags) f.nameTags = [];
+    return true;
+  }
   const relDir = path.dirname(f.path) === '.' ? '' : path.dirname(f.path);
   let name = String(newName).replace(/[\\/:*?"<>|]/g, '_');
   let dest = safeInside(FILES_DIR, path.join(relDir, name));
   if (!dest) return false;
   if (fs.existsSync(dest)) { name = uniqName(path.dirname(dest), name); dest = path.join(path.dirname(dest), name); }
   try {
-    await fsp.rename(path.join(FILES_DIR, f.path), dest);
+    await renameWithRetry(absPathOf(f), dest);
     f.path = path.relative(FILES_DIR, dest);
     f.name = name;
     f.ext = (path.extname(name).slice(1) || '').toLowerCase();
@@ -1391,6 +1691,7 @@ async function renameEntryOnDisk(f, newName, resetNameTags) {
 }
 // 标签↔文件名联动（与前端同一口径）：已包含不加、追加段记入 nameTags、多个用 _ 分隔
 async function nameTagAppendOnDisk(f, tname) {
+  if (isLinkEntry(f)) return false;   // 链接条目不改源文件名（标签↔文件名同步仅限本机文件）
   const nt = Array.isArray(f.nameTags) ? f.nameTags.slice() : [];
   if (nt.some(x => x.toLowerCase() === tname.toLowerCase())) return false;
   if (f.name.toLowerCase().includes(tname.toLowerCase())) return false;
@@ -1608,10 +1909,12 @@ async function pdfPageCount(pdf) {
 }
 const docPdfJobs = new Map();   // 同文件并发请求合流到同一次转换
 async function ensureDocPdf(file) {
+  // PDF 源文件直接逐页出图（不经 ApexDesk 转换）：手机端不能内嵌 PDF（iframe 会变下载）时走同一条页图管线
+  if ((file.ext || '').toLowerCase() === 'pdf') return absPathOf(file);
   // 转 PDF 结果按源 mtime 缓存：PREVIEWS_DIR/<id>.doc.pdf
   const pdf = path.join(PREVIEWS_DIR, file.id + '.doc.pdf');
   const stamp = pdf + '.stamp';
-  const src = path.join(FILES_DIR, file.path);
+  const src = absPathOf(file);
   const mtime = String((await fsp.stat(src)).mtimeMs);
   if (fs.existsSync(pdf) && fs.existsSync(stamp) && fs.readFileSync(stamp, 'utf8') === mtime && fs.statSync(pdf).size > 0) return pdf;
   if (docPdfJobs.has(file.id)) return docPdfJobs.get(file.id);
@@ -1679,7 +1982,7 @@ async function runSolidcraftConvert(src, outBase) {
 }
 async function convertEntryModel3d(f) {
   // 条目 → 缓存于 PREVIEWS_DIR/{id}.gltf|.stl；源文件更新（mtime/size）后重新生成
-  const src = path.join(FILES_DIR, f.path);
+  const src = absPathOf(f);
   if (!fs.existsSync(src)) throw new Error('源文件不存在');
   if (!MODEL3D_CONV_EXTS.has((f.ext || '').toLowerCase())) throw new Error('不支持的 3D 源格式（支持 step/stp/iges/igs/3mf/fcstd/3dm）');
   const srcStat = fs.statSync(src);
@@ -1948,27 +2251,41 @@ async function cadRenderSource(file, src, tmpDxf) {
 const thumbQueue = [];
 let thumbActive = 0;
 const THUMB_CONC = 3;
+// 改名/移动前释放句柄（freeTreeHandles）：thumbPause>0 暂停派发缩略图任务；thumbInFlight 登记在途任务的源文件路径
+let thumbPause = 0;
+const thumbInFlight = new Map();
 function makeThumb(file) {
-  if (file && !file.dominant && (file.type === 'image' || file.type === 'video')) ensurePalette(file);   // 顺带回填主色/色板（色盘搜索），已填即跳过
+  // 主色/色板回填挪到缩略图落盘之后（见 pumpThumbQueue）：不在入队时回源解整图，
+  // NAS/网盘链接批量索引时 node 进程长时间开着源文件句柄 → 资源管理器删文件夹报「文件已在 Node.js 中打开」
   return new Promise(resolve => {
     thumbQueue.push({ file, resolve, ctx: ctxNow() });
     pumpThumbQueue();
   });
 }
 function pumpThumbQueue() {
-  if (thumbActive >= THUMB_CONC || !thumbQueue.length) return;
+  if (thumbPause || thumbActive >= THUMB_CONC || !thumbQueue.length) return;
   const t = thumbQueue.shift();
   thumbActive++;
+  if (t.file) thumbInFlight.set(t, path.normalize(absPathOf(t.file)).toLowerCase());
   ALS.run(t.ctx, () => makeThumbNow(t.file))
     .then(() => {}, () => {})
-    .then(() => { thumbActive--; t.resolve(); setImmediate(pumpThumbQueue); });
+    .then(() => {
+      thumbActive--;
+      // 缩略图已落盘 → 主色/色板从【本地缩略图】回填（ensurePalette 优先用缩略图，不再占网盘源文件句柄）
+      ALS.run(t.ctx, () => ensurePalette(t.file)).then(() => {}, () => {})
+        .then(() => {
+          thumbInFlight.delete(t);   // 色板回填完才放行改名（回填兜底可能读源文件）
+          t.resolve();
+          setImmediate(pumpThumbQueue);
+        });
+    });
 }
 async function makeThumbNow(file) {
   const thumbPath = path.join(THUMBS_DIR, file.id + '.webp');
   // 缓存校验：之前失败留下的空/坏文件不能当缓存用（否则会一直"显示失败"）
   if (fs.existsSync(thumbPath) && fs.statSync(thumbPath).size > 0) return true;
   forceUnlink(thumbPath);
-  const src = path.join(FILES_DIR, file.path);
+  const src = absPathOf(file);
   if (!fs.existsSync(src)) return false;
   // CAD 图纸（DXF 直接出图；DWG 先经 MiniCAD 内核离线转 DXF）→ 400px webp + 矢量预览缓存
   if (['dxf', 'dwg'].includes((file.ext || '').toLowerCase())) {
@@ -2103,7 +2420,7 @@ async function makePreview(file, forceVideo) {
     const cadSvg = path.join(PREVIEWS_DIR, file.id + '.cad.svg');
     if (fs.existsSync(cadSvg) && fs.statSync(cadSvg).size > 0) return cadSvg;
     out = path.join(PREVIEWS_DIR, file.id + '.webp');
-    const src = path.join(FILES_DIR, file.path);
+    const src = absPathOf(file);
     const tmpDxf = out + '.from.dxf';
     const cad = await cadRenderSource(file, src, tmpDxf);
     if (cad) {
@@ -2151,7 +2468,7 @@ async function makePreview(file, forceVideo) {
     }
     PREVIEW_REGEN.add(file.id);
     if (fs.existsSync(gen) && fs.statSync(gen).size > 0) return promote();
-    const src = path.join(FILES_DIR, file.path);
+    const src = absPathOf(file);
     forceUnlink(gen);
     try { await sharp(src, { density: 96 }).rotate().webp({ quality: 88 }).toFile(gen); return promote(); } catch {}
     // 高清优先：ImageMagick 全尺寸合成（psd/ai/eps 实测能出原图大小）
@@ -2183,7 +2500,7 @@ async function makePreview(file, forceVideo) {
     try { fs.unlinkSync(out); } catch {}
     if (!ffmpegPath) return null;
     try {
-      await runBin(ffmpegPath, ['-y', '-i', path.join(FILES_DIR, file.path), '-vn', '-c:a', 'libmp3lame', '-q:a', '4', out]);
+      await runBin(ffmpegPath, ['-y', '-i', absPathOf(file), '-vn', '-c:a', 'libmp3lame', '-q:a', '4', out]);
       return fs.existsSync(out) && fs.statSync(out).size > 0 ? out : null;
     } catch (e) { console.error('preview audio fail', file.name, e.message); return null; }
   }
@@ -2196,7 +2513,7 @@ async function makePreview(file, forceVideo) {
     if (!need && ffmpegPath) {
       // 浏览器解不动的编码（HEVC/MPEG-4 Part 2/AC3 等）会「有声无画」或整段报错，主动转成 H.264+AAC
       try {
-        const mi = await extractMediaInfo(path.join(FILES_DIR, file.path));
+        const mi = await extractMediaInfo(absPathOf(file));
         const vs = mi.streams.find(s => s.type === 'video');
         const as = mi.streams.find(s => s.type === 'audio');
         const vOK = !vs || /^(h264|avc|vp[89]|av1|av01)/i.test(vs.codec || '');
@@ -2208,7 +2525,7 @@ async function makePreview(file, forceVideo) {
     try { fs.unlinkSync(out); } catch {}
     if (!ffmpegPath) return null;
     try {
-      await runBin(ffmpegPath, ['-y', '-i', path.join(FILES_DIR, file.path),
+      await runBin(ffmpegPath, ['-y', '-i', absPathOf(file),
         // -pix_fmt yuv420p 强制 8bit 4:2:0：qtrle/RGB/10bit 源默认会转成 yuv444p，
         // 手机/平板硬解码器不支持 4:4:4，会「黑屏有声」；yuv420p 全平台硬解兼容
         '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-movflags', '+faststart', out]);
@@ -2221,7 +2538,7 @@ async function makePreview(file, forceVideo) {
     if (fs.existsSync(out) && fs.statSync(out).size > 0) return out;
     try { fs.unlinkSync(out); } catch {}
     const tmp = out + '.pdfcraft.png';
-    if (await pdfRenderPage(path.join(FILES_DIR, file.path), 1, 150, tmp)) {
+    if (await pdfRenderPage(absPathOf(file), 1, 150, tmp)) {
       try {
         await sharp(tmp).webp({ quality: 88 }).toFile(out);
         fsp.unlink(tmp).catch(() => {});
@@ -2244,7 +2561,7 @@ async function ensurePalette(f) {
   if (!sharp || !f || f.dominant) return false;
   if (f.type !== 'image' && f.type !== 'video') return false;
   const thumb = path.join(THUMBS_DIR, f.id + '.webp');
-  const src = fs.existsSync(thumb) && fs.statSync(thumb).size > 0 ? thumb : path.join(FILES_DIR, f.path);
+  const src = fs.existsSync(thumb) && fs.statSync(thumb).size > 0 ? thumb : absPathOf(f);
   try {
     const st = await sharp(src).stats();
     if (st && st.dominant) f.dominant = hexOf(st.dominant);
@@ -2339,6 +2656,87 @@ async function importPath(absPath, folderId) {
   return out;
 }
 
+// ===== 网络链接导入（局域网网盘拖入资源）=====
+// 【不复制源文件】：把网络路径登记为链接条目（scope='lan'/'cloud'），双击/预览/下载按原始路径读取源文件。
+// 同一路径重复登记复用原条目（幂等，局域网同步可反复调用）。
+async function importLink(abs, folderId, scope) {
+  const st = await fsp.stat(abs).catch(() => null);
+  if (!st || !st.isFile()) return null;
+  const key = path.normalize(abs).toLowerCase();
+  const exist = state.files.find(x => x.linkPath && path.normalize(x.linkPath).toLowerCase() === key && !x.trashed);
+  if (exist) return exist;
+  const base = path.basename(abs);
+  const ext = (path.extname(base).slice(1) || '').toLowerCase();
+  const file = {
+    id: uid() + uid(), name: base, path: abs, linkPath: abs, scope: scope || 'lan',
+    ext, type: typeOf(ext), size: st.size,
+    width: null, height: null, duration: null, mtime: st.mtimeMs, dominant: null, palette: null,
+    importedAt: Date.now(), rating: 0, color: null, tags: [], favorite: false,
+    folderId: folderId || 'root', note: '', trashed: false, trashedAt: null, viewedAt: null, hidden: false, customThumb: false
+  };
+  if (sharp && file.type === 'image') {
+    // 只读文件头取宽高（轻量、短句柄）；主色/色板由缩略图落盘后 ensurePalette 回填。
+    // 不在同步扫描里解整图：NAS 上几百个文件连环全量解码既慢又长时间占句柄（删文件夹报「文件已打开」）
+    try { const m = await sharp(abs).metadata(); file.width = m.width; file.height = m.height; } catch {}
+  }
+  if (file.type === 'video' || file.type === 'audio') {
+    try { file.duration = await extractDuration(abs); } catch { file.duration = null; }
+  }
+  state.files.push(file);
+  makeThumb(file);
+  return file;
+}
+// 局域网目录链 → scope 命名空间文件夹（同级同名复用，缺则补建；同步/导入幂等共用）
+function ensureLanFolder(parentId, name, scope, auto) {
+  const s = scope || 'lan';
+  let cur = state.folders.find(x => (x.parentId || 'root') === (parentId || 'root') && x.name === name && !x.trashed && scopeOf(x) === s);
+  if (!cur) {
+    cur = { id: 'f' + uid(), name, parentId: parentId || 'root', coverFileId: null, pinned: false, icon: '', iconColor: '', showSubEntries: null, createdAt: Date.now(), scope: s };
+    if (auto) cur.auto = 1;   // 自动目录链标记：链空了可回收（手动建的文件夹绝不动）
+    state.folders.push(cur);
+  }
+  return cur;
+}
+// 网络文件路径 → 自动目录链（UNC \\server\share\a\b\f → 顶层「share (server)」下 a/b；盘符 Z:\a\b\f → 顶层「Z:」下 a/b）
+function chainFolderFor(abs, scope) {
+  const s = String(abs || '');
+  let topName = '网络资源', rest = '';
+  const m = /^[\\/]{2}([^\\/]+)[\\/]([^\\/]+)(.*)$/.exec(s);
+  const d = /^([a-z]:)[\\/](.*)$/i.exec(s);
+  if (m) { topName = `${m[2]} (${m[1]})`; rest = m[3] || ''; }
+  else if (d) { topName = d[1].toUpperCase(); rest = d[2] || ''; }   // d[1] 已含冒号（如 "C:"），不再补
+  const segs = rest.split(/[\\/]/).filter(Boolean);
+  segs.pop();   // 末段是文件名
+  let top = state.folders.find(x => (x.parentId || 'root') === 'root' && x.name === topName && !x.trashed && scopeOf(x) === scope);
+  if (!top) {
+    top = { id: 'f' + uid(), name: topName, parentId: 'root', coverFileId: null, pinned: false, icon: '', iconColor: '', showSubEntries: null, createdAt: Date.now(), scope: scope || 'lan', auto: 1 };
+    state.folders.push(top);
+  }
+  let fid = top.id;
+  for (const seg of segs) fid = ensureLanFolder(fid, seg, scope, 1).id;
+  return fid;
+}
+
+// 自动目录链空壳回收：auto 标记的文件夹，链上没有任何文件、也没有手动建的子文件夹时整体删掉
+// （链接导入/测试残留的 C:\… 路径链最容易留下空壳；手动建的文件夹不带 auto 标记，绝不会被删）
+function pruneAutoFolders() {
+  let removed = 0, again = true;
+  while (again) {
+    again = false;
+    for (const f of [...state.folders]) {
+      if (!f.auto || f.trashed) continue;
+      const ids = folderTreeIds(f.id);
+      let keep = false;
+      for (const x of state.files) if (ids.has(x.folderId)) { keep = true; break; }
+      if (!keep) for (const g of state.folders) if (g.id !== f.id && ids.has(g.id) && !g.auto) { keep = true; break; }
+      if (keep) continue;
+      state.folders = state.folders.filter(x => !ids.has(x.id));
+      removed++; again = true;
+    }
+  }
+  return removed;
+}
+
 // Eagle 库导入（插件）
 async function eagleImport(libPath) {
   const imagesDir = fs.existsSync(path.join(libPath, 'images')) ? path.join(libPath, 'images') : libPath;
@@ -2372,6 +2770,131 @@ async function eagleImport(libPath) {
   return count;
 }
 
+// ===== 网盘 / 局域网同步 =====
+// 网盘适配器接口【留口】（参考 CloudDrive 多网盘聚合思路）：每个适配器实现 auth(conn)/listFiles(conn)/syncIndex(conn)，
+// 把网盘文件索引同步进 scope='cloud' 命名空间；具体同步逻辑待开发，配置与调度已就位。
+const CLOUD_TYPES = {
+  aliyun: { name: '阿里云盘', desc: '阿里云盘开放平台 OAuth 授权连接（参考 CloudDrive 聚合挂载）' },
+  lanzou: { name: '蓝奏云盘', desc: '蓝奏云盘账号 Cookie / 分享口令连接' },
+  baidu: { name: '百度云盘', desc: '百度网盘开放平台 OAuth 授权连接' }
+};
+const cloudAdapters = {};
+for (const type of Object.keys(CLOUD_TYPES)) {
+  cloudAdapters[type] = {
+    type, name: CLOUD_TYPES[type].name,
+    async auth() { throw new Error(`${CLOUD_TYPES[type].name}同步接口尚未开发（已预留接口）`); },
+    async listFiles() { throw new Error(`${CLOUD_TYPES[type].name}同步接口尚未开发（已预留接口）`); },
+    async syncIndex() { throw new Error(`${CLOUD_TYPES[type].name}同步接口尚未开发（已预留接口）`); }
+  };
+}
+// 网盘同步调度：遍历已启用连接走适配器 syncIndex（当前适配器为接口桩，返回「尚未开发」）
+async function syncCloudDrives() {
+  const results = [];
+  for (const d of (config.cloudDrives || [])) {
+    if (!d.enabled) { results.push({ id: d.id, name: d.name, ok: false, skipped: true, error: '未启用' }); continue; }
+    try {
+      await cloudAdapters[d.type].syncIndex(d);
+      d.lastSync = Date.now();
+      results.push({ id: d.id, name: d.name, ok: true });
+    } catch (e) {
+      results.push({ id: d.id, name: d.name, ok: false, error: e.message });
+    }
+  }
+  saveConfig();
+  return results;
+}
+// 局域网同步：自动同步局域网内文件夹的「索引数据」（链接条目，不复制文件）
+// 源端消失的条目先记时间，持续缺失超过宽限期（LAN_MISSING_GRACE，30 分钟）才移除连接；手动 force 立即对齐。
+// 扫描不完整（任一子目录读失败：NAS 休眠/网络抖动/权限）时本轮不删任何连接，防误删。
+const LAN_MISSING_GRACE = 30 * 60 * 1000;
+const _lanMissing = new Map();   // linkPath(小写) → 首次发现消失的时间戳
+async function syncLanRoot(root, force) {
+  const base = normFsPath(root.path);
+  const st = await fsp.stat(base).catch(() => null);
+  if (!st || !st.isDirectory()) return { id: root.id, name: root.name, ok: false, error: '网络路径不可达：' + base };
+  // 顶层只显示同步根本身（如「浏览器 (192.168.0.66)」），不再显示 \\server\share\… 的上级目录链；
+  // 树上直接是同步根的下级目录（旧「共享资源/5. 软件/浏览器」链下次同步自动迁到新链，空壳由 pruneAutoFolders 回收）
+  let topName;
+  const um = /^[\\/]{2}([^\\/]+)[\\/](.+)$/.exec(base);
+  if (um) {
+    const segs = um[2].split(/[\\/]+/).filter(Boolean);
+    topName = `${segs[segs.length - 1] || um[2]} (${um[1]})`;
+  } else {
+    topName = path.basename(base) || base;
+  }
+  const top = ensureLanFolder(null, topName, 'lan', true).id;
+  const seen = new Set();
+  let added = 0, scanComplete = true;
+  const stack = [[base, top]];
+  while (stack.length) {
+    const [abs, fid] = stack.pop();
+    let entries = [];
+    try { entries = await fsp.readdir(abs, { withFileTypes: true }); } catch { scanComplete = false; continue; }
+    for (const e of entries) {
+      if (e.name.startsWith('.') || IGNORE_RE.test(e.name)) continue;
+      const abs2 = path.join(abs, e.name);
+      if (e.isDirectory()) { stack.push([abs2, ensureLanFolder(fid, e.name, 'lan', 1).id]); continue; }
+      if (!e.isFile()) continue;
+      const key = path.normalize(abs2).toLowerCase();
+      seen.add(key);
+      const before = state.files.length;
+      const f = await importLink(abs2, fid, 'lan');
+      if (f && state.files.length > before) added++;
+      if (f && f.folderId !== fid) f.folderId = fid;   // 源端移动过：分类跟随目录结构
+    }
+  }
+  let removed = 0;
+  const now = Date.now();
+  // 尾部分隔符先剥掉再补一个：path.normalize 会给 UNC 共享根（\\server\share）补尾斜杠，直接拼会得到双斜杠导致 startsWith 永远失配
+  const baseKey = path.normalize(base).toLowerCase().replace(/[\\/]+$/, '') + path.sep;
+  for (const f of [...state.files]) {
+    if (!isLinkEntry(f) || f.trashed) continue;
+    const key = path.normalize(f.linkPath).toLowerCase();
+    if (!key.startsWith(baseKey)) continue;             // 只管本同步源下的连接
+    if (seen.has(key)) { _lanMissing.delete(key); continue; }
+    const t0 = _lanMissing.get(key);
+    if (!scanComplete || !force) {                      // 扫描不完整/自动同步：先记时间，宽限期后才清
+      if (t0 === undefined) { _lanMissing.set(key, now); continue; }
+      if (!scanComplete || now - t0 < LAN_MISSING_GRACE) continue;
+    }
+    _lanMissing.delete(key);
+    state.files = state.files.filter(x => x.id !== f.id);
+    try { fs.rmSync(path.join(THUMBS_DIR, f.id + '.webp'), { force: true }); } catch {}
+    removed++;
+  }
+  root.lastSync = Date.now();
+  return { id: root.id, name: root.name, ok: true, added, removed, total: seen.size, scanComplete };
+}
+async function syncLanRoots(force, onlyId) {
+  const out = [];
+  for (const r of (config.lanRoots || [])) {
+    if (onlyId && r.id !== onlyId) continue;
+    if (!onlyId && !r.enabled) continue;
+    out.push(await syncLanRoot(r, force).catch(e => ({ id: r.id, name: r.name, ok: false, error: e.message })));
+  }
+  saveConfig();
+  // 有链接增删才回收自动目录链空壳（空的镜像目录平时保留，避免每次扫描都删了又建）
+  if (out.some(r => r && (r.removed > 0 || r.added > 0)) && pruneAutoFolders()) saveState();
+  return out;
+}
+// 自动同步（后台定时，60 秒一跳按各自间隔与开关动态调度）：局域网文件夹索引 + 网盘（接口留口）
+const _lastAuto = { lan: 0, cloud: 0 };
+setInterval(() => {
+  const now = Date.now();
+  try {
+    if (config.lanSync && config.lanSync.enabled && (config.lanRoots || []).length
+      && now - _lastAuto.lan >= Math.max(1, +config.lanSync.intervalMin || 10) * 60000) {
+      _lastAuto.lan = now;
+      syncLanRoots(false).then(r => { if (r.some(x => x.ok && (x.added || x.removed))) saveState(true); }).catch(() => {});
+    }
+    if (config.cloudSync && config.cloudSync.enabled && (config.cloudDrives || []).length
+      && now - _lastAuto.cloud >= Math.max(1, +config.cloudSync.intervalMin || 30) * 60000) {
+      _lastAuto.cloud = now;
+      syncCloudDrives().catch(() => {});
+    }
+  } catch {}
+}, 60000).unref();
+
 // ---------- 画板筛选 ----------
 function matchBoard(file, board) {
   if (file.trashed) return false;
@@ -2398,7 +2921,7 @@ function matchBoard(file, board) {
 // ---------- HTTP ----------
 const MIME = {
   '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8',
-  '.css': 'text/css; charset=utf-8', '.json': 'application/json; charset=utf-8',
+  '.css': 'text/css; charset=utf-8', '.json': 'application/json; charset=utf-8', '.wasm': 'application/wasm',
   '.svg': 'image/svg+xml', '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg',
   '.gif': 'image/gif', '.webp': 'image/webp', '.ico': 'image/x-icon', '.woff2': 'font/woff2',
   '.mp4': 'video/mp4', '.webm': 'video/webm', '.mp3': 'audio/mpeg', '.wav': 'audio/wav',
@@ -2409,8 +2932,32 @@ const MIME = {
 };
 
 function json(res, data, code = 200) {
-  res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-cache' });
-  res.end(JSON.stringify(data));
+  const body = JSON.stringify(data);
+  const headers = { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-cache' };
+  // 大 JSON 响应压缩（加载速度关键）：/api/state 数 MB，局域网/手机端传输时间占比最大
+  const ae = String((res.req && res.req.headers['accept-encoding']) || '');
+  const len = Buffer.byteLength(body);
+  if (len > 16 * 1024 && (/\bbr\b/.test(ae) || /\bgzip\b/.test(ae))) {
+    const useBrotli = /\bbr\b/.test(ae) && zlib.brotliCompress;
+    const cb = (e, z) => {
+      if (e || !z || z.length >= len) {
+        headers['Content-Length'] = len;
+        res.writeHead(code, headers);
+        return res.end(body);
+      }
+      headers['Content-Encoding'] = useBrotli ? 'br' : 'gzip';
+      headers['Content-Length'] = z.length;
+      headers['Vary'] = 'Accept-Encoding';
+      res.writeHead(code, headers);
+      res.end(z);
+    };
+    if (useBrotli) zlib.brotliCompress(body, { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 5 } }, cb);
+    else zlib.gzip(body, cb);
+    return;
+  }
+  headers['Content-Length'] = len;
+  res.writeHead(code, headers);
+  res.end(body);
 }
 function readBody(req) {
   return new Promise((resolve, reject) => {
@@ -2431,10 +2978,37 @@ function readRawBody(req, limit = 300 * 1024 * 1024) {
 function serveFile(res, filePath, mime, req) {
   fs.stat(filePath, (err, st) => {
     if (err) { res.writeHead(404); res.end('not found'); return; }
-    const headers = { 'Content-Type': mime || 'application/octet-stream', 'Cache-Control': 'no-cache, must-revalidate', 'Accept-Ranges': 'bytes' };
+    // 缓存策略（加载速度关键）：
+    // - 带版本号 ?v= 的静态资源（app.js/style.css 等随版本号更新）→ 强缓存一年，二次打开零请求
+    // - 其余（入口页/缩略图/原文件/预览）→ 协商缓存：ETag/Last-Modified 命中即 304（零字节，不再全量重下）
+    const versioned = /[?&]v=/.test((req && req.url) || '');
+    const headers = {
+      'Content-Type': mime || 'application/octet-stream',
+      'Cache-Control': versioned ? 'public, max-age=31536000, immutable' : 'no-cache',
+      'Accept-Ranges': 'bytes'
+    };
+    const etag = `"${st.size.toString(16)}-${Math.floor(st.mtimeMs).toString(16)}"`;
+    headers['ETag'] = etag;
+    headers['Last-Modified'] = st.mtime.toUTCString();
+    if (req && (req.method === 'GET' || req.method === 'HEAD')) {
+      const inm = req.headers['if-none-match'];
+      const ims = req.headers['if-modified-since'];
+      const etagHit = !!(inm && inm.split(',').some(t => {
+        t = t.trim();
+        return t === etag || t === 'W/' + etag;
+      }));
+      const timeHit = !inm && !!ims && Math.floor(st.mtimeMs / 1000) * 1000 <= Date.parse(ims);
+      if (etagHit || timeHit) {
+        res.writeHead(304, { 'ETag': etag, 'Last-Modified': headers['Last-Modified'], 'Cache-Control': headers['Cache-Control'] });
+        return res.end();
+      }
+    }
     // Range/206：媒体拖进度、非 faststart mp4 的尾部 moov 都依赖分段请求
     const range = req && req.headers.range;
-    const m = range && String(range).match(/bytes=(\d*)-(\d*)/);
+    // If-Range 不匹配（文件已更新）时忽略 Range 回全量，避免新旧内容拼接
+    const ifRange = req && req.headers['if-range'];
+    const rangeOk = !(ifRange && ifRange.trim() !== etag && ifRange.trim() !== headers['Last-Modified']);
+    const m = range && rangeOk && String(range).match(/bytes=(\d*)-(\d*)/);
     if (m && (m[1] !== '' || m[2] !== '')) {
       let start, end;
       if (m[1] === '') { start = Math.max(0, st.size - Number(m[2])); end = st.size - 1; }
@@ -2458,11 +3032,49 @@ function serveFile(res, filePath, mime, req) {
 }
 // 流式输出：客户端中断（图片 src 被重渲染/取消）时必须销毁读流，否则 fd 泄漏
 // 会把缓存文件锁死（Windows 下 unlink/覆盖全失败 → 预览只能退回原文件）
+// 正在输出的读流登记表：改名/移动文件夹前中断释放句柄（否则 Windows 报「正被其他程序占用」）
+const activeStreams = new Set();   // { rs, base } base=规范化小写绝对路径
 function pipeFile(res, filePath, opts) {
   const rs = fs.createReadStream(filePath, opts);
-  rs.on('error', () => { try { res.destroy(); } catch {} });
-  res.on('close', () => rs.destroy());
+  const rec = { rs, base: path.normalize(filePath).toLowerCase() };
+  activeStreams.add(rec);
+  const drop = () => { activeStreams.delete(rec); };
+  rs.on('error', () => { drop(); try { res.destroy(); } catch {} });
+  res.on('close', () => { drop(); try { rs.destroy(); } catch {} });
   rs.pipe(res);
+}
+function releaseStreamsUnder(targetAbs, isFile) {
+  const t = path.normalize(targetAbs).toLowerCase();
+  for (const rec of [...activeStreams]) {
+    if (isFile ? rec.base === t : (rec.base === t || rec.base.startsWith(t + path.sep))) {
+      activeStreams.delete(rec);
+      try { rec.rs.destroy(); } catch {}
+    }
+  }
+}
+// 改名/移动前释放本进程对目标（文件或目录树）的句柄：
+// ① 取消排队中的缩略图任务（目标树内的本次生成放弃，后续按需重建）② 中断在途读流 ③ 等在途缩略图任务跑完
+async function freeTreeHandles(targetAbs) {
+  let isFile = true;
+  try { isFile = fs.statSync(targetAbs).isFile(); } catch {}
+  thumbPause++;
+  try {
+    const t = path.normalize(targetAbs).toLowerCase();
+    const under = (p) => isFile ? p === t : (p === t || p.startsWith(t + path.sep));
+    for (let i = thumbQueue.length - 1; i >= 0; i--) {
+      const j = thumbQueue[i];
+      if (j.file && under(path.normalize(absPathOf(j.file)).toLowerCase())) { thumbQueue.splice(i, 1); j.resolve(); }
+    }
+    releaseStreamsUnder(targetAbs, isFile);
+    // 在途任务（sharp 解码 / ffmpeg 子进程）：等它们结束即放句柄，上限 10 秒
+    const t0 = Date.now();
+    while (Date.now() - t0 < 10000) {
+      let busy = false;
+      for (const [, p] of thumbInFlight) if (under(p)) { busy = true; break; }
+      if (!busy) break;
+      await new Promise(r => setTimeout(r, 150));
+    }
+  } finally { thumbPause--; if (!thumbPause) setImmediate(pumpThumbQueue); }
 }
 // 强制删除：只读属性挡路时先放开权限再删
 function forceUnlink(p) {
@@ -2574,6 +3186,154 @@ const zipUnescape = s => s
   .replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>')
   .replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&#(\d+);/g, (_, d) => String.fromCharCode(+d));
 
+// ---------- 压缩包查看（archive-viewer 插件：网页内浏览 zip/7z/rar/tar/gz…，全程不落盘） ----------
+// 内核：本机开源 7-Zip（LGPL）7z.exe —— 列目录 `l -slt`、读单文件 `e -so`（流式出 stdout，不写临时文件）；
+// 解压到指定路径用 `x -o<路径>`（用户显式动作，直接写目标目录，同样不经临时目录）。
+// 双层包（.tar.gz/.tgz…）：外层解出的 tar 流经管道喂给内层 7z（-si -ttar），两层都不落盘。
+const Z7_PATH = (() => {
+  const cands = [
+    'C:\\Program Files\\7-Zip\\7z.exe',
+    'C:\\Program Files (x86)\\7-Zip\\7z.exe',
+    'D:\\Program Files\\7-Zip\\7z.exe',
+    'E:\\Program Files\\7-Zip\\7z.exe'
+  ];
+  for (const c of cands) { try { if (fs.existsSync(c)) return c; } catch {} }
+  try {
+    const out = execFileSync('where', ['7z'], { windowsHide: true, encoding: 'utf8', timeout: 5000 }).trim().split(/\r?\n/)[0];
+    if (out && fs.existsSync(out)) return out;
+  } catch {}
+  return '';
+})();
+const isTarBundle = name => /\.(tar\.(gz|bz2|xz|zst)|tgz|taz|tbz2|txz)$/i.test(String(name || ''));
+function z7Missing() { return Z7_PATH ? '' : '未检测到 7-Zip（7z.exe），无法在线查看压缩包'; }
+
+// 运行 7z 子进程收集输出（纯内存/管道，不落盘）
+function run7z(args) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(Z7_PATH, args, { windowsHide: true });
+    const out = [], err = [];
+    child.on('error', reject);
+    child.stdout.on('data', d => out.push(d));
+    child.stderr.on('data', d => err.push(d));
+    child.on('close', code => resolve({ code, out: Buffer.concat(out), err: Buffer.concat(err).toString('utf8') }));
+    child.stdin.end();
+  });
+}
+// 双层包管道：外层 x -so 的 tar 流直接喂内层子进程（不落盘）
+function run7zPipe(outerArgs, innerArgs) {
+  return new Promise((resolve, reject) => {
+    const outer = spawn(Z7_PATH, outerArgs, { windowsHide: true });
+    const inner = spawn(Z7_PATH, innerArgs, { windowsHide: true });
+    const out = [], err = [];
+    outer.on('error', reject);
+    inner.on('error', reject);
+    outer.stdout.pipe(inner.stdin);
+    outer.stderr.on('data', () => {});
+    inner.stdout.on('data', d => out.push(d));
+    inner.stderr.on('data', d => err.push(d));
+    inner.on('close', code => resolve({ code, out: Buffer.concat(out), err: Buffer.concat(err).toString('utf8') }));
+    outer.on('close', () => {});
+  });
+}
+// 解析 `7z l -slt` 机器可读输出 → 条目数组
+function parse7zSlt(text) {
+  const entries = [];
+  let cur = null;
+  const flush = () => { if (cur) { entries.push(cur); cur = null; } };
+  for (const raw of String(text || '').split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line) { flush(); continue; }
+    const i = line.indexOf(' = ');
+    if (i < 0) continue;
+    const k = line.slice(0, i), v = line.slice(i + 3);
+    if (k === 'Path') {
+      flush();
+      cur = { name: v.replace(/\\/g, '/'), size: 0, mtime: '', isDir: false, encrypted: false };
+    } else if (cur) {
+      if (k === 'Size') cur.size = parseInt(v, 10) || 0;
+      else if (k === 'Modified') cur.mtime = v;
+      else if (k === 'Attributes') { if (v.startsWith('D')) cur.isDir = true; }
+      else if (k === 'Encrypted') cur.encrypted = v.trim() === '+';
+    }
+  }
+  flush();
+  for (const e of entries) if (/\/$/.test(e.name)) e.isDir = true;
+  return entries;
+}
+// 列压缩包条目（不落盘）；双层包自动穿透内层 tar
+async function archiveList(fileName, abs) {
+  const r = await run7z(['l', '-slt', '-ba', '-sccUTF-8', '--', abs]);
+  if (r.code !== 0 && !r.out.length) throw new Error(r.err.trim() || '无法读取压缩包');
+  const entries = parse7zSlt(r.out.toString('utf8'));
+  // 双层包（.tar.gz/.tgz…）：外层只有内层 tar 一个条目 → 穿透列 tar 内容；穿透失败回退外层
+  if (isTarBundle(fileName)) {
+    const pr = await run7zPipe(['x', '-so', '-p', '-y', '--', abs], ['l', '-slt', '-ba', '-sccUTF-8', '-si', '-ttar']);
+    if (pr.code === 0) {
+      const inner = parse7zSlt(pr.out.toString('utf8'));
+      if (inner.length) return { entries: inner, tarBundle: true };
+    }
+  }
+  return { entries, tarBundle: false };
+}
+// 流式取压缩包内单个文件（e -so → stdout 管道给 HTTP 响应，全程不落盘）
+function archiveEntryStream(fileName, abs, entryName, res, mime, dlName) {
+  const args = ['e', '-so', '-p', '-y', '-spd'];
+  let proc, outerProc = null;
+  if (isTarBundle(fileName)) {
+    // 双层：外层 tar 流 → 内层 e -so -si -ttar <entry>（开关必须在 -- 之前，-- 后只跟条目名）
+    outerProc = spawn(Z7_PATH, ['x', '-so', '-p', '-y', '--', abs], { windowsHide: true });
+    const inner = spawn(Z7_PATH, [...args, '-si', '-ttar', '--', entryName], { windowsHide: true });
+    outerProc.stdout.pipe(inner.stdin);
+    outerProc.stderr.on('data', () => {});
+    outerProc.on('close', () => {});
+    proc = inner;
+  } else {
+    proc = spawn(Z7_PATH, [...args, '--', abs, entryName], { windowsHide: true });
+  }
+  const headers = {
+    'Content-Type': mime || 'application/octet-stream',
+    'Cache-Control': 'no-store',
+    'X-Content-Type-Options': 'nosniff'
+  };
+  if (dlName) headers['Content-Disposition'] = `attachment; filename*=UTF-8''${encodeURIComponent(dlName)}`;
+  let sent = false, errBuf = '';
+  proc.stdout.on('data', d => {
+    if (!sent) { sent = true; res.writeHead(200, headers); }
+    res.write(d);
+  });
+  proc.stderr.on('data', d => { if (!sent) errBuf += d; });
+  proc.on('close', code => {
+    if (!sent) {
+      // 空文件（0 字节）没有 data 事件但成功：回 200 空响应；其余才是错误
+      if (code === 0 && !errBuf.trim()) {
+        res.writeHead(200, headers);
+        return res.end();
+      }
+      res.writeHead(404, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ error: (errBuf.trim() || '读取条目失败').split(/\r?\n/)[0] }));
+      return;
+    }
+    res.end();
+  });
+  proc.on('error', () => {
+    if (!sent) { res.writeHead(500); res.end(); }
+  });
+  res.on('close', () => { try { proc.kill(); } catch {} try { if (outerProc) outerProc.kill(); } catch {} });
+}
+// 解压到指定路径（用户显式动作；直接写目标目录，不经临时目录）
+async function archiveExtractTo(fileName, abs, dest, entries) {
+  fs.mkdirSync(dest, { recursive: true });
+  const list = Array.isArray(entries) ? entries.filter(x => typeof x === 'string' && x) : [];
+  if (isTarBundle(fileName)) {
+    const inner = ['x', '-si', '-ttar', '-y', '-p', '-spd', '-o' + dest, ...(list.length ? ['--', ...list] : [])];
+    const r = await run7zPipe(['x', '-so', '-p', '-y', '--', abs], inner);
+    if (r.code !== 0) throw new Error(r.err.trim().split(/\r?\n/)[0] || '解压失败');
+    return;
+  }
+  const r = await run7z(['x', '-y', '-p', '-spd', '-o' + dest, '--', abs, ...list]);
+  if (r.code !== 0) throw new Error(r.err.trim().split(/\r?\n/)[0] || '解压失败');
+}
+
 // ---------- EPUB 电子书解析（EPUB 预览插件） ----------
 async function extractEpub(filePath) {
   const buf = await fsp.readFile(filePath);
@@ -2648,7 +3408,7 @@ const pptExportJobs = new Map();
 async function ensurePptSlides(file) {
   const dir = path.join(PREVIEWS_DIR, file.id + '.pptslides');
   const stamp = path.join(dir, '.stamp');
-  const src = path.join(FILES_DIR, file.path);
+  const src = absPathOf(file);
   const mtime = String((await fsp.stat(src)).mtimeMs);
   const list = () => fs.readdirSync(dir).filter(n => /^slide_\d+\.png$/.test(n)).sort();
   if (fs.existsSync(stamp) && fs.readFileSync(stamp, 'utf8') === mtime && fs.existsSync(dir)) return list();
@@ -2713,9 +3473,36 @@ async function extractXlsx(filePath) {
   const ssXml = (readZipEntry(buf, 'xl/sharedStrings.xml') || Buffer.alloc(0)).toString('utf8');
   const shared = [...ssXml.matchAll(/<si>([\s\S]*?)<\/si>/g)].map(x =>
     zipUnescape([...x[1].matchAll(/<t[^>]*>([\s\S]*?)<\/t>/g)].map(t => t[1]).join('')));
-  const sheetNames = names.filter(n => /^xl\/worksheets\/sheet\d+\.xml$/i.test(n))
-    .sort((a, b) => (+a.match(/\d+/)[0]) - (+b.match(/\d+/)[0]));
-  return sheetNames.map((n, si) => {
+  // 解析 xl/workbook.xml 取真实工作表名称（<sheet name="..." r:id="..."/>）+ 顺序
+  const wbXml = (readZipEntry(buf, 'xl/workbook.xml') || Buffer.alloc(0)).toString('utf8');
+  const sheetDefs = [];
+  for (const sm of wbXml.matchAll(/<sheet\b([^>]*?)\/?>/g)) {
+    const nameM = sm[1].match(/\bname="([^"]*)"/);
+    const ridM = sm[1].match(/\br:id="([^"]*)"/);
+    if (nameM && ridM) sheetDefs.push({ name: zipUnescape(nameM[1]), rid: ridM[1] });
+  }
+  // 解析 xl/_rels/workbook.xml.rels 映射 r:id → worksheet 文件名
+  const relsXml = (readZipEntry(buf, 'xl/_rels/workbook.xml.rels') || Buffer.alloc(0)).toString('utf8');
+  const ridToTarget = {};
+  for (const rm of relsXml.matchAll(/<Relationship\b([^>]*?)\/?>/g)) {
+    const idM = rm[1].match(/\bId="([^"]*)"/);
+    const targetM = rm[1].match(/\bTarget="([^"]*)"/);
+    if (idM && targetM) {
+      let t = targetM[1].replace(/^\//, '');
+      if (!t.startsWith('xl/')) t = 'xl/' + t;
+      ridToTarget[idM[1]] = t;
+    }
+  }
+  // 按 workbook.xml 顺序排列（真实顺序 + 真实名称）；兜底：解析失败按文件名序号
+  let sheetList = sheetDefs
+    .map(sd => ({ name: sd.name, file: ridToTarget[sd.rid] }))
+    .filter(s => s.file && names.includes(s.file));
+  if (!sheetList.length) {
+    sheetList = names.filter(n => /^xl\/worksheets\/sheet\d+\.xml$/i.test(n))
+      .sort((a, b) => (+a.match(/\d+/)[0]) - (+b.match(/\d+/)[0]))
+      .map((n, i) => ({ name: `Sheet ${i + 1}`, file: n }));
+  }
+  return sheetList.map(({ name: sName, file: n }) => {
     const xml = (readZipEntry(buf, n) || Buffer.alloc(0)).toString('utf8');
     const rows = [];
     for (const rm of xml.matchAll(/<row[^>]*>([\s\S]*?)<\/row>/g)) {
@@ -2733,7 +3520,7 @@ async function extractXlsx(filePath) {
       }
       rows.push(cells);
     }
-    return { name: `Sheet ${si + 1}`, rows: rows.slice(0, 500) };
+    return { name: sName, rows: rows.slice(0, 500) };
   });
 }
 
@@ -3008,7 +3795,7 @@ async function mcpCallTool(name, a = {}) {
     case 'get_entry_path': {
       const f = fById(a.id);
       if (!f) throw new Error('entry not found: ' + a.id);
-      return { id: f.id, name: f.name, path: path.join(FILES_DIR, f.path) };
+      return { id: f.id, name: f.name, path: absPathOf(f) };
     }
     case 'download_file': {
       const f = fById(a.id);
@@ -3025,7 +3812,7 @@ async function mcpCallTool(name, a = {}) {
     case 'read_file_base64': {
       const f = fById(a.id);
       if (!f) throw new Error('entry not found: ' + a.id);
-      const abs = path.join(FILES_DIR, f.path);
+      const abs = absPathOf(f);
       const max = Math.min(Math.max(1024, +a.max_bytes || 20 * 1024 * 1024), 20 * 1024 * 1024);
       const st = await fsp.stat(abs);
       if (st.size > max) throw new Error(`file too large (${st.size} bytes > ${max}); use download_file instead`);
@@ -3036,9 +3823,12 @@ async function mcpCallTool(name, a = {}) {
       const f = fById(a.id);
       if (!f) throw new Error('entry not found: ' + a.id);
       if (typeof a.name === 'string' && a.name && a.name !== f.name) {
-        const oldPath = path.join(FILES_DIR, f.path);
+        if (isLinkEntry(f)) { f.name = a.name; f.ext = (path.extname(a.name).slice(1) || '').toLowerCase(); f.type = typeOf(f.ext); }
+        else {
+        const oldPath = absPathOf(f);
         const newRel = f.path.replace(/[^/\\]*$/, a.name);
         try { await fsp.rename(oldPath, path.join(FILES_DIR, newRel)); f.path = newRel; f.name = a.name; f.ext = (path.extname(a.name).slice(1) || '').toLowerCase(); f.type = typeOf(f.ext); } catch {}
+        }
       }
       if (typeof a.note === 'string') f.note = a.note;
       if (typeof a.rating === 'number') f.rating = a.rating;
@@ -3123,7 +3913,7 @@ async function mcpCallTool(name, a = {}) {
       if (!f) throw new Error('folder not found: ' + a.id);
       const oldRel = folderRelPath(f.id);
       f.name = String(a.name).slice(0, 80); saveState();
-      if (LIB_MODE === 'standard' && oldRel) {
+      if (LIB_MODE === 'standard' && oldRel && scopeOf(f) === 'local') {
         try { fs.renameSync(path.join(FILES_DIR, oldRel), path.join(FILES_DIR, folderRelPath(f.id))); } catch {}
       }
       return { id: f.id, name: f.name };
@@ -3133,7 +3923,7 @@ async function mcpCallTool(name, a = {}) {
       if (!f) throw new Error('folder not found: ' + a.id);
       const oldRel = folderRelPath(f.id);
       f.parentId = a.parent_id || 'root'; saveState();
-      if (LIB_MODE === 'standard' && oldRel) {
+      if (LIB_MODE === 'standard' && oldRel && scopeOf(f) === 'local') {
         try {
           const dest = path.join(FILES_DIR, folderRelPath(f.id));
           fs.mkdirSync(path.dirname(dest), { recursive: true });
@@ -3233,7 +4023,7 @@ async function mcpCallTool(name, a = {}) {
         const byHash = {};
         for (const f of arr) {
           let h;
-          try { h = crypto.createHash('md5').update(fs.readFileSync(path.join(FILES_DIR, f.path))).digest('hex'); }
+          try { h = crypto.createHash('md5').update(fs.readFileSync(absPathOf(f))).digest('hex'); }
           catch (e) { continue; }
           (byHash[h] = byHash[h] || []).push(f);
         }
@@ -3282,11 +4072,11 @@ async function mcpCallTool(name, a = {}) {
     case 'get_entry_exif': {
       const f = fById(a.id);
       if (!f) throw new Error('entry not found: ' + a.id);
-      return { ok: true, exif: await extractExif(path.join(FILES_DIR, f.path)) };
+      return { ok: true, exif: await extractExif(absPathOf(f)) };
     }
     case 'get_media_info': {
       const f = fById(a.id); if (!f) throw new Error('entry not found: ' + a.id);
-      const mi = await extractMediaInfo(path.join(FILES_DIR, f.path));
+      const mi = await extractMediaInfo(absPathOf(f));
       return {
         ok: true, id: f.id, name: f.name,
         duration: mi.duration != null ? mi.duration : (f.duration != null ? f.duration : null),
@@ -3299,7 +4089,7 @@ async function mcpCallTool(name, a = {}) {
       const f = fById(a.id);
       if (!f) throw new Error('entry not found: ' + a.id);
       if (!sharp) throw new Error('图片处理组件不可用');
-      const src = path.join(FILES_DIR, f.path);
+      const src = absPathOf(f);
       let img = sharp(src, { density: 96 });
       const crMcp = a.crop;
       if (crMcp && Number(crMcp.width) > 0 && Number(crMcp.height) > 0) {
@@ -3333,7 +4123,7 @@ async function mcpCallTool(name, a = {}) {
     case 'set_audio_cover_thumbnail': {
       const f = fById(a.id);
       if (!f) throw new Error('entry not found: ' + a.id);
-      const src = path.join(FILES_DIR, f.path);
+      const src = absPathOf(f);
       const outPng = path.join(APPDATA, 'audio-cover-' + f.id + '.png');
       try {
         if (ffmpegPath) await runBin(ffmpegPath, ['-y', '-i', src, '-map', '0:v', '-frames:v', '1', outPng]);
@@ -3428,41 +4218,41 @@ async function mcpCallTool(name, a = {}) {
     // ===== 插件功能对应的 MCP 工具（与 HTTP API 同源逻辑） =====
     case 'read_text_file': {
       const f = fById(a.id); if (!f) throw new Error('entry not found: ' + a.id);
-      const buf = await fsp.readFile(path.join(FILES_DIR, f.path));
+      const buf = await fsp.readFile(absPathOf(f));
       const text = decodeText(buf, a.encoding);
       // PDF 二进制按文本解出来是乱码：现有方式优先，解不出可读文本时用 pdfcraft-cli text 兜底（阅读顺序）
       if ((f.type === 'pdf' || (f.ext || '').toLowerCase() === 'pdf') && !isSaneText(text)) {
-        const t = await pdfExtractText(path.join(FILES_DIR, f.path));
+        const t = await pdfExtractText(absPathOf(f));
         if (t !== null && t.trim()) return { ok: true, id: f.id, name: f.name, content: t, source: 'pdfcraft-cli' };
       }
       return { ok: true, id: f.id, name: f.name, content: text };
     }
     case 'write_text_file': {
       const f = fById(a.id); if (!f) throw new Error('entry not found: ' + a.id);
-      const abs = path.join(FILES_DIR, f.path);
+      const abs = absPathOf(f);
       await writeTextFile(abs, String(a.content ?? ''), a.encoding || 'utf-8');
       const st = await fsp.stat(abs); f.size = st.size; f.mtime = st.mtimeMs; saveState();
       return { ok: true, id: f.id, size: f.size };
     }
     case 'parse_epub': {
       const f = fById(a.id); if (!f) throw new Error('entry not found: ' + a.id);
-      return Object.assign({ ok: true }, await extractEpub(path.join(FILES_DIR, f.path)));
+      return Object.assign({ ok: true }, await extractEpub(absPathOf(f)));
     }
     case 'parse_pptx': {
       const f = fById(a.id); if (!f) throw new Error('entry not found: ' + a.id);
-      return { ok: true, slides: await extractPptx(path.join(FILES_DIR, f.path)) };
+      return { ok: true, slides: await extractPptx(absPathOf(f)) };
     }
     case 'parse_xlsx': {
       const f = fById(a.id); if (!f) throw new Error('entry not found: ' + a.id);
-      return { ok: true, sheets: await extractXlsx(path.join(FILES_DIR, f.path)) };
+      return { ok: true, sheets: await extractXlsx(absPathOf(f)) };
     }
     case 'parse_docx': {
       const f = fById(a.id); if (!f) throw new Error('entry not found: ' + a.id);
-      return { ok: true, text: await extractDocxText(path.join(FILES_DIR, f.path)) };
+      return { ok: true, text: await extractDocxText(absPathOf(f)) };
     }
     case 'install_font': case 'uninstall_font': {
       const f = fById(a.id); if (!f) throw new Error('entry not found: ' + a.id);
-      const src = path.join(FILES_DIR, f.path);
+      const src = absPathOf(f);
       const fontDir = path.join(process.env.LOCALAPPDATA || '', 'Microsoft', 'Windows', 'Fonts');
       const dst = path.join(fontDir, f.name);
       const regName = path.basename(f.name, path.extname(f.name)) + ' (TrueType)';
@@ -3488,7 +4278,7 @@ async function mcpCallTool(name, a = {}) {
         const f = fById(id);
         if (!f || f.type !== 'image') { failed.push(id); continue; }
         try {
-          const abs = path.join(FILES_DIR, f.path);
+          const abs = absPathOf(f);
           if (name === 'compress_images') {
             const quality = Math.max(20, Math.min(100, +a.quality || 75));
             const tmp = abs + '.cmp.tmp';
@@ -3560,8 +4350,9 @@ async function mcpCallTool(name, a = {}) {
         idx++;
         if (newName === target.name) continue;
         if (f) {
+          if (isLinkEntry(f)) { f.name = newName; f.ext = (path.extname(newName).slice(1) || '').toLowerCase(); f.type = typeOf(f.ext); renamed++; continue; }   // 链接条目：只改连接显示名，不动源文件
           const newRel = f.path.replace(/[^/\\]*$/, newName);
-          try { await fsp.rename(path.join(FILES_DIR, f.path), path.join(FILES_DIR, newRel)); f.path = newRel; f.name = newName; f.ext = (path.extname(newName).slice(1) || '').toLowerCase(); f.type = typeOf(f.ext); renamed++; } catch {}
+          try { await fsp.rename(absPathOf(f), path.join(FILES_DIR, newRel)); f.path = newRel; f.name = newName; f.ext = (path.extname(newName).slice(1) || '').toLowerCase(); f.type = typeOf(f.ext); renamed++; } catch {}
         } else { folder.name = newName; renamed++; }
       }
       saveState();
@@ -3673,7 +4464,7 @@ async function mcpCallTool(name, a = {}) {
     // ===== 外部工具（pdfcraft-cli / solidcraft-cli / cadtools） =====
     case 'pdf_text': {
       const f = fById(a.id); if (!f) throw new Error('entry not found: ' + a.id);
-      const full = await pdfExtractText(path.join(FILES_DIR, f.path));
+      const full = await pdfExtractText(absPathOf(f));
       if (full === null) throw new Error('PDF 文本提取失败（pdfcraft-cli 不可用或解析出错）');
       const allPages = full.split('\f');
       const want = parsePageSpec(a.pages, allPages.length);
@@ -3686,7 +4477,7 @@ async function mcpCallTool(name, a = {}) {
       const dpi = Math.max(24, Math.min(300, +a.dpi || 96));
       const outPng = path.join(PREVIEWS_DIR, f.id + '.p' + page + (dpi !== 96 ? '.d' + dpi : '') + '.png');
       if (!(fs.existsSync(outPng) && fs.statSync(outPng).size > 0)) {
-        if (!(await pdfRenderPage(path.join(FILES_DIR, f.path), page, dpi, outPng))) {
+        if (!(await pdfRenderPage(absPathOf(f), page, dpi, outPng))) {
           throw new Error('PDF 渲染失败（pdfcraft-cli 不可用或渲染出错）');
         }
       }
@@ -3784,14 +4575,18 @@ async function handleApi(req, res, url, sid) {
     const isViewedLog = method === 'POST' && /^\/api\/file\/[\w-]+\/viewed$/.test(p);
     // 打开本地路径（资源管理器）/ 用本机默认软件打开（/api/open）是只读动作，局域网只读模式也允许
     const isOpenLocal = method === 'POST' && (p === '/api/open-local' || p === '/api/open');
+    // 解除文件/文件夹占用/自动解锁：系统维护动作（不改库数据），局域网只读也允许
+    const isUnlock = method === 'POST' && (/^\/api\/file\/[\w-]+\/(auto-)?unlock$/.test(p) || /^\/api\/folder\/[\w-]+\/unlock$/.test(p));
     // 切换资源库只影响本会话（服务端多库会话），不改资料库内容——局域网只读也允许；创建库仍禁止
     const isLibSwitch = method === 'POST' && p === '/api/library/switch';
     // 刷新文件夹信息（手机设置页「储存」）：按磁盘实况刷新库内文件/文件夹信息（保留标注）——只读动作，局域网也允许
     const isLibRebuild = method === 'POST' && p === '/api/library/rebuild';
+    // 压缩包解压到指定路径（含其它电脑的 UNC 共享目录）：不改资料库数据，是「下载/导出」性质动作，局域网允许
+    const isArcExtract = method === 'POST' && p === '/api/archive/extract';
     // 共享文件/文件夹（含子树）：局域网用户可编辑保存文本内容（.txt/.md 等）；删除/回收一律禁止
     const mTxtSave = method === 'POST' ? p.match(/^\/api\/file\/([\w-]+)\/text$/) : null;
     const isSharedTextSave = !!(mTxtSave && fileLanEditable(state.files.find(x => x.id === mTxtSave[1])));
-    if (!(method === 'GET' || method === 'HEAD' || isViewedLog || isOpenLocal || isLibSwitch || isLibRebuild || isSharedTextSave)) {
+    if (!(method === 'GET' || method === 'HEAD' || isViewedLog || isOpenLocal || isUnlock || isLibSwitch || isLibRebuild || isSharedTextSave || isArcExtract)) {
       return json(res, { error: '局域网只读访问，不能修改资料库' }, 403);
     }
   }
@@ -3923,7 +4718,7 @@ async function handleApi(req, res, url, sid) {
 
   // ---- 状态 ----
   if (p === '/api/state' && method === 'GET') {
-    sweepMissingFiles();   // 本地（资源管理器）删除同步：外部删掉的文件/文件夹即时从库里移除
+    setImmediate(sweepMissingFiles);   // 本地（资源管理器）删除同步：外部删掉的文件/文件夹从库里移除（不阻塞 /api/state 响应）
     const out = Object.assign({}, state, { syncRev, library: config.libs.find(l => l.id === ctxNow().id) || config.libs.find(l => l.id === config.current) });
     out.folders = state.folders.filter(f => !f.trashed);   // 废纸篓中的文件夹不出现在文件夹树
     out.lanReadOnly = !local;   // 局域网用户只读（本机为 false）
@@ -3962,6 +4757,15 @@ async function handleApi(req, res, url, sid) {
     }
     if (b.network && typeof b.network === 'object') {
       if ('lanEnabled' in b.network) { config.lanEnabled = !!b.network.lanEnabled; saveConfig(); }
+    }
+    // 网盘 / 局域网同步配置（同步功能扩展：网盘接口留口 + 局域网文件夹索引自动同步）
+    if (b.cloudSync && typeof b.cloudSync === 'object') {
+      config.cloudSync = { enabled: b.cloudSync.enabled !== false, intervalMin: Math.max(1, +b.cloudSync.intervalMin || 30) };
+      saveConfig();
+    }
+    if (b.lanSync && typeof b.lanSync === 'object') {
+      config.lanSync = { enabled: b.lanSync.enabled !== false, intervalMin: Math.max(1, +b.lanSync.intervalMin || 10) };
+      saveConfig();
     }
     // 侧栏/信息栏拖宽保存（clamp 180~520 / 240~520 由前端做，服务端存原值，但拒绝 NaN）
     for (const k of ['sidebarWidth', 'inspectorWidth']) {
@@ -4039,6 +4843,131 @@ async function handleApi(req, res, url, sid) {
     return json(res, { ok: true, imported: n });
   }
 
+  // ---- 局域网网盘链接导入：【不复制源文件】只建连接（记录 UNC/网络路径），数据进 scope 命名空间 ----
+  if (p === '/api/link-import' && method === 'POST') {
+    const body = await readBody(req);
+    const paths = Array.isArray(body.paths) ? body.paths : [];
+    const targetScope = body.scope === 'cloud' ? 'cloud' : 'lan';
+    const folderId = body.folderId && state.folders.some(x => x.id === body.folderId) ? body.folderId : null;
+    const files = [];
+    const skipped = [];
+    for (const raw of paths) {
+      const abs = normFsPath(raw);
+      if (!abs || !isNetPath(abs)) continue;
+      // 只收真网络路径（UNC/网络映射盘）：本机磁盘路径拒绝，防止局域网范围出现「C:」等盘符目录链
+      if (!(await isNetworkLinkPath(abs))) { skipped.push({ path: raw, reason: '仅支持网络路径（UNC \\\\server\\share 或网络映射盘）；本机磁盘文件请直接拖入导入' }); continue; }
+      const st = await fsp.stat(abs).catch(() => null);
+      if (!st) continue;
+      if (st.isFile()) {
+        const f = await importLink(abs, folderId || chainFolderFor(abs, targetScope), targetScope);
+        if (f && !files.includes(f)) files.push(f);
+      } else if (st.isDirectory()) {
+        // 目录：按源端结构镜像目录链建索引（空目录也建文件夹），文件全部登记为连接
+        const base = folderId || chainFolderFor(path.join(abs, 'x'), targetScope);
+        const stack = [[abs, base]];
+        while (stack.length) {
+          const [d, fid] = stack.pop();
+          let entries = [];
+          try { entries = await fsp.readdir(d, { withFileTypes: true }); } catch { continue; }
+          for (const e of entries) {
+            if (e.name.startsWith('.') || IGNORE_RE.test(e.name)) continue;
+            const abs2 = path.join(d, e.name);
+            if (e.isDirectory()) { stack.push([abs2, ensureLanFolder(fid, e.name, targetScope, 1).id]); continue; }
+            if (!e.isFile()) continue;
+            const f = await importLink(abs2, fid, targetScope);
+            if (f && !files.includes(f)) files.push(f);
+          }
+        }
+      }
+    }
+    saveState(true);
+    if (!files.length && skipped.length) return json(res, { ok: false, error: skipped[0].reason, skipped }, 400);
+    return json(res, { ok: true, imported: files.length, files, skipped });
+  }
+
+  // ---- 网盘连接（阿里云盘 / 蓝奏云盘 / 百度云盘，参考 CloudDrive 项目）：同步接口留口 ----
+  if (p === '/api/cloud-drives' && method === 'GET') {
+    return json(res, { ok: true, drives: config.cloudDrives || [], types: CLOUD_TYPES, sync: config.cloudSync || { enabled: true, intervalMin: 30 } });
+  }
+  if (p === '/api/cloud-drives' && method === 'POST') {
+    const b = await readBody(req);
+    const type = String(b.type || '');
+    if (!CLOUD_TYPES[type]) return json(res, { error: '不支持的网盘类型（可选：阿里云盘 / 蓝奏云盘 / 百度云盘）' }, 400);
+    const d = {
+      id: 'cd' + uid(), type, name: String(b.name || CLOUD_TYPES[type].name).slice(0, 40) || CLOUD_TYPES[type].name,
+      enabled: b.enabled !== false, auth: (b.auth && typeof b.auth === 'object') ? b.auth : {},
+      createdAt: Date.now(), lastSync: null
+    };
+    config.cloudDrives.push(d);
+    saveConfig();
+    return json(res, { ok: true, drive: d });
+  }
+  const mCdTest = p.match(/^\/api\/cloud-drives\/([\w-]+)\/test$/);
+  if (mCdTest && method === 'POST') {
+    const d = (config.cloudDrives || []).find(x => x.id === mCdTest[1]);
+    if (!d) return json(res, { error: 'not found' }, 404);
+    try { await cloudAdapters[d.type].auth(d); return json(res, { ok: true }); }
+    catch (e) { return json(res, { ok: false, error: e.message }); }
+  }
+  const mCd = p.match(/^\/api\/cloud-drives\/([\w-]+)$/);
+  if (mCd && method === 'PATCH') {
+    const d = (config.cloudDrives || []).find(x => x.id === mCd[1]);
+    if (!d) return json(res, { error: 'not found' }, 404);
+    const b = await readBody(req);
+    if ('name' in b) d.name = String(b.name || '').slice(0, 40) || d.name;
+    if ('enabled' in b) d.enabled = !!b.enabled;
+    if (b.auth && typeof b.auth === 'object') d.auth = Object.assign({}, d.auth, b.auth);
+    saveConfig();
+    return json(res, { ok: true, drive: d });
+  }
+  if (mCd && method === 'DELETE') {
+    config.cloudDrives = (config.cloudDrives || []).filter(x => x.id !== mCd[1]);
+    saveConfig();
+    return json(res, { ok: true });
+  }
+  // 网盘同步（接口留口：调度适配器 syncIndex，当前适配器为桩，返回「尚未开发」）
+  if (p === '/api/cloud-sync' && method === 'POST') {
+    const results = await syncCloudDrives();
+    return json(res, { ok: true, results, note: '网盘同步接口已预留，具体实现待开发' });
+  }
+
+  // ---- 局域网同步：自动同步局域网内文件夹的索引数据（链接条目，不复制文件） ----
+  if (p === '/api/lan-roots' && method === 'GET') {
+    return json(res, { ok: true, roots: config.lanRoots || [], sync: config.lanSync || { enabled: true, intervalMin: 10 } });
+  }
+  if (p === '/api/lan-roots' && method === 'POST') {
+    const b = await readBody(req);
+    const rp = normFsPath(b.path);
+    if (!rp || !isNetPath(rp)) return json(res, { error: '不是有效的网络路径（如 \\\\server\\share\\folder）' }, 400);
+    // 局域网同步源只收真网络路径（UNC/网络映射盘）：本机磁盘目录同步会在局域网范围生成「C:」等盘符目录链
+    if (!(await isNetworkLinkPath(rp))) return json(res, { error: '局域网同步源只支持网络路径（UNC \\\\server\\share 或网络映射盘）；本机磁盘目录请用「导入文件夹」' }, 400);
+    const r = {
+      id: 'lr' + uid(), path: rp, name: String(b.name || path.basename(rp) || rp).slice(0, 60),
+      enabled: b.enabled !== false, createdAt: Date.now(), lastSync: null
+    };
+    config.lanRoots.push(r);
+    saveConfig();
+    return json(res, { ok: true, root: r });
+  }
+  const mLrSync = p.match(/^\/api\/lan-roots\/([\w-]+)\/sync$/);
+  if (mLrSync && method === 'POST') {
+    const results = await syncLanRoots(true, mLrSync[1]);
+    saveState(true);
+    return json(res, { ok: true, results });
+  }
+  const mLr = p.match(/^\/api\/lan-roots\/([\w-]+)$/);
+  if (mLr && method === 'DELETE') {
+    config.lanRoots = (config.lanRoots || []).filter(x => x.id !== mLr[1]);
+    saveConfig();
+    return json(res, { ok: true });
+  }
+  if (p === '/api/lan-sync' && method === 'POST') {
+    const b = await readBody(req).catch(() => ({}));
+    const results = await syncLanRoots(!!(b && b.force));
+    saveState(true);
+    return json(res, { ok: true, results });
+  }
+
   // ---- 文件操作 ----
   const mFile = p.match(/^\/api\/file\/([\w-]+)$/);
   if (mFile && method === 'GET') {
@@ -4054,22 +4983,46 @@ async function handleApi(req, res, url, sid) {
     const allow = ['rating', 'color', 'tags', 'favorite', 'folderId', 'note', 'hidden', 'url', 'copyright', 'nameTags'];
     // 改名：磁盘同步改名（1:1）；重名加 `(n) ` 前缀
     if ('name' in b && b.name && b.name !== f.name) {
+      if (isLinkEntry(f)) {
+        // 链接条目：只改本地连接的显示名，不动网盘/局域网上的源文件
+        f.name = String(b.name).replace(/[\\/:*?"<>|]/g, '_');
+        f.ext = (path.extname(f.name).slice(1) || '').toLowerCase();
+        f.type = typeOf(f.ext);
+      } else {
       const relDir = path.dirname(f.path) === '.' ? '' : path.dirname(f.path);
       let name = String(b.name).replace(/[\\/:*?"<>|]/g, '_');
       let dest = safeInside(FILES_DIR, path.join(relDir, name));
       if (dest) {
         if (fs.existsSync(dest)) { name = uniqName(path.dirname(dest), name); dest = path.join(path.dirname(dest), name); }
         try {
-          await fsp.rename(path.join(FILES_DIR, f.path), dest);
+          await renameWithRetry(absPathOf(f), dest);
           f.path = path.relative(FILES_DIR, dest);
           f.name = name;
           f.ext = (path.extname(name).slice(1) || '').toLowerCase();
           f.type = typeOf(f.ext);
-        } catch {}
+        } catch (e) {
+          // 瞬时占用（杀毒/索引/预览缩略图）不打断用户：进后台队列持续重试到成功，索引先提交新名字
+          if (e && (e.code === 'EPERM' || e.code === 'EBUSY')) {
+            enqueueRename(absPathOf(f), dest);
+            f.path = path.relative(FILES_DIR, dest);
+            f.name = name;
+            f.ext = (path.extname(name).slice(1) || '').toLowerCase();
+            f.type = typeOf(f.ext);
+          }
+        }
+      }
       }
     }
+    const prevFolderId = f.folderId;
     for (const k of allow) if (k in b) f[k] = b[k];
-    if ('folderId' in b) await moveFileToFolder(f, b.folderId || 'root');
+    if ('folderId' in b) {
+      // 移动失败（磁盘没动）：回滚 folderId 并报错，绝不静默吞——否则索引说在新位置、磁盘还在原处
+      if (await moveFileToFolder(f, b.folderId || 'root') === false) {
+        f.folderId = prevFolderId;
+        saveState();
+        return json(res, { error: '移动失败：文件正被其他程序占用（杀毒/索引/预览缩略图等也可能短暂占用），请稍候重试' }, 500);
+      }
+    }
     saveState();
     return json(res, { ok: true, file: f });
   }
@@ -4080,7 +5033,7 @@ async function handleApi(req, res, url, sid) {
     if (!f) return json(res, { error: 'not found' }, 404);
     const b = await readBody(req);
     const folderId = b.folderId || 'root';
-    const src = path.join(FILES_DIR, f.path);
+    const src = absPathOf(f);
     if (!fs.existsSync(src)) return json(res, { error: '源文件不在磁盘上' }, 400);
     const tmp = path.join(APPDATA, 'uploads');
     fs.mkdirSync(tmp, { recursive: true });
@@ -4104,6 +5057,7 @@ async function handleApi(req, res, url, sid) {
     if (f) {
       await purgeFileOnDisk(f);
       state.files = state.files.filter(x => x.id !== f.id);
+      pruneAutoFolders();   // 链接删除后回收自动目录链空壳（防止残留 C:\… 路径链）
       saveState();
     }
     return json(res, { ok: true });
@@ -4113,6 +5067,19 @@ async function handleApi(req, res, url, sid) {
     const f = state.files.find(x => x.id === mCopy[1]);
     if (!f) return json(res, { error: 'not found' }, 404);
     const b = await readBody(req);
+    if (isLinkEntry(f)) {
+      // 链接条目「创建副本」：不复制网盘/局域网源文件，只再建一个指向同一源文件的连接
+      const nl = JSON.parse(JSON.stringify(f));
+      nl.id = uid() + uid();
+      nl.name = '副本 - ' + f.name;
+      nl.importedAt = Date.now();
+      nl.trashed = false; nl.trashedAt = null;
+      if (b.folderId) nl.folderId = b.folderId;
+      state.files.push(nl);
+      makeThumb(nl);
+      saveState();
+      return json(res, { ok: true, file: nl });
+    }
     const nf = JSON.parse(JSON.stringify(f));
     nf.id = uid() + uid();
     nf.name = '副本 - ' + f.name;
@@ -4124,7 +5091,7 @@ async function handleApi(req, res, url, sid) {
     let n = 1;
     while (fs.existsSync(path.join(FILES_DIR, nf.path))) nf.path = path.join(folderRelPath(nf.folderId), `(${n++}) ` + nf.name);
     try { fs.mkdirSync(path.dirname(path.join(FILES_DIR, nf.path)), { recursive: true }); } catch {}
-    await fsp.copyFile(path.join(FILES_DIR, f.path), path.join(FILES_DIR, nf.path)).catch(() => {});
+    await fsp.copyFile(absPathOf(f), path.join(FILES_DIR, nf.path)).catch(() => {});
     // 副本也补时长（老记录没有 duration 字段时重新提取）
     if ((nf.type === 'video' || nf.type === 'audio') && nf.duration == null) nf.duration = await extractDuration(path.join(FILES_DIR, nf.path));
     state.files.push(nf);
@@ -4248,6 +5215,7 @@ async function handleApi(req, res, url, sid) {
       saveState();
       return json(res, { ok: true, count: files.length });
     }
+    const failed = [];   // 被占用/磁盘失败的条目 id（移动等动作部分成功时如实上报）
     for (const f of files) {
       if (b.action === 'trash') { f.trashed = true; f.trashedAt = Date.now(); await trashFileOnDisk(f); }
       else if (b.action === 'restore') { f.trashed = false; f.trashedAt = null; await restoreFileOnDisk(f); }
@@ -4257,22 +5225,24 @@ async function handleApi(req, res, url, sid) {
       else if (b.action === 'color') f.color = b.value || null;
       else if (b.action === 'addTag') { if (!f.tags.includes(b.value)) f.tags.push(b.value); }
       else if (b.action === 'removeTag') f.tags = f.tags.filter(t => t !== b.value);
-      else if (b.action === 'move') await moveFileToFolder(f, b.value || 'root');
+      else if (b.action === 'move') { if (await moveFileToFolder(f, b.value || 'root') === false) failed.push(f.id); }   // 被占用移动失败的记账，绝不静默
     }
     saveState();
-    return json(res, { ok: true, count: files.length });
+    return json(res, { ok: true, count: files.length, failed });
   }
 
   // ---- 文件夹 ----
   if (p === '/api/folders' && method === 'POST') {
     const b = await readBody(req);
     const parentId = b.parentId || 'root';
+    // scope 命名空间：lan=局域网 / cloud=网盘 / local=本机（默认）——目录、标签等数据彼此隔离
+    const fScope = (b.scope === 'lan' || b.scope === 'cloud') ? b.scope : 'local';
     // 原版式稀疏 ranking：大数间隔，便于中间插序
     const nextOrder = state.folders.filter(x => (x.parentId || 'root') === parentId && x.id !== 'root')
       .reduce((m, x) => Math.max(m, typeof x.order === 'number' ? x.order : -1), 0) + ORDER_STEP;
-    const f = { id: 'f' + uid(), name: siblingFolderName(parentId, b.name || '新建文件夹'), parentId, coverFileId: null, pinned: false, icon: '', iconColor: '', showSubEntries: null, createdAt: Date.now(), order: nextOrder };
+    const f = { id: 'f' + uid(), name: siblingFolderName(parentId, b.name || '新建文件夹'), parentId, coverFileId: null, pinned: false, icon: '', iconColor: '', showSubEntries: null, createdAt: Date.now(), order: nextOrder, scope: fScope };
     state.folders.push(f);
-    if (LIB_MODE === 'standard') { try { fs.mkdirSync(path.join(FILES_DIR, folderRelPath(f.id)), { recursive: true }); } catch {} }
+    if (LIB_MODE === 'standard' && fScope === 'local') { try { fs.mkdirSync(path.join(FILES_DIR, folderRelPath(f.id)), { recursive: true }); } catch {} }
     saveState();
     return json(res, { ok: true, folder: f });
   }
@@ -4299,17 +5269,19 @@ async function handleApi(req, res, url, sid) {
     if (f) {
       const b = await readBody(req);
       const oldRel = folderRelPath(f.id);
-      const prevName = f.name, prevParent = f.parentId;
       if ('order' in b) { const n = Number(b.order); if (Number.isFinite(n)) f.order = n; }
+      // 结构字段（名字/父级）先算不落索引：磁盘改名成功后才提交——
+      // 中途若被对账看到"新名字派生的路径不存在"，会按缺失清条目（"文件夹消失"变体重演）
+      let nextParent = f.parentId;
       if ('parentId' in b && b.parentId !== f.id) {
         // 防环：不能把文件夹移进它自己或它的子孙里
         if (folderTreeIds(f.id).has(b.parentId)) return json(res, { error: '不能移动到自己的子文件夹内' }, 400);
-        f.parentId = b.parentId;
+        nextParent = b.parentId;
       }
-      if ('name' in b) f.name = b.name;
+      let nextName = 'name' in b ? b.name : f.name;
       // 1:1 目录树：同级重名消歧（改名/移动时）
       const structChanged = ('name' in b) || ('parentId' in b);
-      if (structChanged) f.name = siblingFolderName(f.parentId || 'root', f.name, f.id);
+      if (structChanged) nextName = siblingFolderName(nextParent || 'root', nextName, f.id);
       if ('coverFileId' in b) f.coverFileId = b.coverFileId;
       if ('pinned' in b) f.pinned = !!b.pinned;
       if ('hidden' in b) f.hidden = !!b.hidden;
@@ -4317,28 +5289,51 @@ async function handleApi(req, res, url, sid) {
       if ('icon' in b) f.icon = b.icon ? String(b.icon) : '';
       if ('iconColor' in b) f.iconColor = b.iconColor ? String(b.iconColor) : '';
       if ('showSubEntries' in b) f.showSubEntries = b.showSubEntries == null ? null : !!b.showSubEntries;
-      // 标准库：文件夹树随磁盘移动/改名——【磁盘先改，成功才提交】；失败整体回滚并把原因报给界面
+      // 标准库：文件夹树随磁盘移动/改名——【磁盘先改，成功才提交索引】
       // （此前 try{}catch{} 吞掉 EPERM/占用等失败：索引与磁盘分叉 → 对账按磁盘清掉条目 → "文件夹消失"）
-      if (LIB_MODE === 'standard' && oldRel && structChanged) {
-        const dest = path.join(FILES_DIR, folderRelPath(f.id));
-        if (path.normalize(dest) !== path.normalize(path.join(FILES_DIR, oldRel))) {
+      if (LIB_MODE === 'standard' && oldRel && structChanged && scopeOf(f) === 'local') {   // 网络命名空间文件夹：只改索引结构，不动磁盘
+        // 虚拟打上目标名字/父级精确推导新盘路径（与 folderRelOf 同一套字符清洗口径）
+        const relOfNext = (name) => folderRelOf(state.folders.map(x => x.id === f.id ? { ...x, name, parentId: nextParent } : x), f.id);
+        let newRel = relOfNext(nextName);
+        const srcAbs = path.join(FILES_DIR, oldRel);
+        let dest = path.join(FILES_DIR, newRel);
+        if (path.normalize(dest) !== path.normalize(srcAbs)) {
+          // 磁盘层同名消歧：目标名被「磁盘上存在但索引里没有」的目录占住时（事故残留/外部新建），
+          // Windows rename 会报 EPERM——与"文件被占用"同一个错误码，不消歧就被误报成占用
+          if (fs.existsSync(dest)) {
+            const base = nextName; let n = 1, cand = nextName;
+            while (fs.existsSync(path.join(FILES_DIR, relOfNext(cand)))
+              || state.folders.some(x => (x.parentId || 'root') === (nextParent || 'root') && x.id !== f.id && !x.trashed && x.name === cand)) cand = `(${n++}) ` + base;
+            nextName = cand;
+            newRel = relOfNext(nextName);
+            dest = path.join(FILES_DIR, newRel);
+          }
           try {
             fs.mkdirSync(path.dirname(dest), { recursive: true });
-            fs.renameSync(path.join(FILES_DIR, oldRel), dest);
+            await renameWithRetry(srcAbs, dest);   // 瞬时占用（缩略图/杀毒/索引）带退避重试
           } catch (e) {
-            f.name = prevName; f.parentId = prevParent;
-            saveState();
-            const busy = e && (e.code === 'EPERM' || e.code === 'EBUSY' || e.code === 'ENOTEMPTY');
-            return json(res, { error: busy ? '移动/改名失败：文件夹内有文件正被占用，请关闭预览/编辑后重试' : ('移动/改名失败：' + (e.message || e.code || '磁盘操作失败')) }, 500);
+            const code = e && e.code;
+            const busy = code === 'EPERM' || code === 'EBUSY';
+            if (busy) {
+              // 占用不打断用户：索引照常提交新名字，磁盘改名进后台队列持续重试到成功
+              enqueueRename(srcAbs, dest);
+            } else {
+              saveState();
+              return json(res, { error: '移动/改名失败：' + ((code === 'ENOTEMPTY' || code === 'EEXIST') ? '目标位置已有同名文件夹' : (e.message || code || '磁盘操作失败')) }, 500);
+            }
           }
           for (const x of state.files) {
+            if (isLinkEntry(x)) continue;   // 链接条目的 path 是网络路径，不参与本机磁盘改名连锁
             const np = path.normalize(x.path);
             const pre = path.normalize(oldRel) + path.sep;
-            if (np.startsWith(pre)) x.path = path.join(folderRelPath(f.id), np.slice(pre.length));
-            else if (np === path.normalize(oldRel)) x.path = path.join(folderRelPath(f.id), path.basename(x.path));
+            if (np.startsWith(pre)) x.path = path.join(newRel, np.slice(pre.length));
+            else if (np === path.normalize(oldRel)) x.path = path.join(newRel, path.basename(x.path));
           }
         }
       }
+      // 磁盘已就位（或纯属性变更）：此刻才提交结构字段
+      f.parentId = nextParent;
+      f.name = nextName;
       saveState();
     }
     return json(res, { ok: true });
@@ -4354,6 +5349,7 @@ async function handleApi(req, res, url, sid) {
       for (const f of state.files) if (ids.has(f.folderId)) await purgeFileOnDisk(f);
       state.files = state.files.filter(x => !ids.has(x.folderId));
       state.folders = state.folders.filter(x => !ids.has(x.id));
+      pruneAutoFolders();   // 连带回收因此空掉的自动目录链
     } else {
       // 整树移入废纸篓（保留原目录树 + 原名，子文件一并进废纸篓，可恢复）
       await trashFolderOnDisk(target);
@@ -4368,8 +5364,9 @@ async function handleApi(req, res, url, sid) {
     const name = (b.name || '').trim();
     if (!name) return json(res, { error: '标签名称不能为空' }, 400);
     const groupId = b.groupId || 'tg-none';
-    if (state.tags.some(t => t.groupId === groupId && t.name === name)) return json(res, { error: '该标签组下存在同名标签' }, 400);
-    const t = { id: 'tag' + uid(), name, groupId, color: b.color || '#4f8ef7' };
+    const tScope = (b.scope === 'lan' || b.scope === 'cloud') ? b.scope : 'local';   // 标签数据按 scope 命名空间与本机隔离
+    if (state.tags.some(t => t.groupId === groupId && t.name === name && scopeOf(t) === tScope)) return json(res, { error: '该标签组下存在同名标签' }, 400);
+    const t = { id: 'tag' + uid(), name, groupId, color: b.color || '#4f8ef7', scope: tScope };
     state.tags.push(t);
     saveState();
     return json(res, { ok: true, tag: t });
@@ -4422,8 +5419,9 @@ async function handleApi(req, res, url, sid) {
     const b = await readBody(req);
     const name = (b.name || '').trim();
     if (!name) return json(res, { error: '标签组名不为空' }, 400);
-    if (state.tagGroups.some(g => g.name === name)) return json(res, { error: '存在同名标签组' }, 400);
-    const g = { id: 'tg' + uid(), name, color: b.color || '#888888', order: state.tagGroups.length };
+    const gScope = (b.scope === 'lan' || b.scope === 'cloud') ? b.scope : 'local';
+    if (state.tagGroups.some(g => g.name === name && scopeOf(g) === gScope)) return json(res, { error: '存在同名标签组' }, 400);
+    const g = { id: 'tg' + uid(), name, color: b.color || '#888888', order: state.tagGroups.length, scope: gScope };
     state.tagGroups.push(g);
     saveState();
     return json(res, { ok: true, group: g });
@@ -4469,7 +5467,8 @@ async function handleApi(req, res, url, sid) {
   // ---- 画板 ----
   if (p === '/api/boards' && method === 'POST') {
     const b = await readBody(req);
-    const board = { id: 'b' + uid(), name: b.name || '新画板', parentId: b.parentId || null, filters: b.filters || {}, manualIds: [], pinned: false, sortOrder: state.boards.length };
+    const bScope = (b.scope === 'lan' || b.scope === 'cloud') ? b.scope : 'local';
+    const board = { id: 'b' + uid(), name: b.name || '新画板', parentId: b.parentId || null, filters: b.filters || {}, manualIds: [], pinned: false, sortOrder: state.boards.length, scope: bScope };
     state.boards.push(board);
     saveState();
     return json(res, { ok: true, board });
@@ -4552,7 +5551,8 @@ async function handleApi(req, res, url, sid) {
     const b = await readBody(req);
     const f = state.files.find(x => x.id === b.id);
     if (f && process.platform === 'win32') {
-      exec(`explorer /select,"${path.join(FILES_DIR, f.path).replace(/\//g, '\\')}"`, { windowsHide: true });
+      // spawn 参数数组不走 shell：exec shell 形式带空格/特殊字符路径会被 cmd 转义搞坏，表现为「点了没反应」
+      spawn('explorer.exe', ['/select,', absPathOf(f).replace(/\//g, '\\')], { windowsHide: true, detached: true }).on('error', () => {});
     }
     return json(res, { ok: true });
   }
@@ -4560,7 +5560,7 @@ async function handleApi(req, res, url, sid) {
     const b = await readBody(req);
     const f = state.files.find(x => x.id === b.id);
     if (f && process.platform === 'win32') {
-      const abs = path.join(FILES_DIR, f.path).replace(/\//g, '\\');
+      const abs = absPathOf(f).replace(/\//g, '\\');
       // 选择打开方式：显示名映射到可执行命令（start 别名解析不了中文显示名）；
       // 未映射的（UWP 照片/电影和电视等）回退系统默认应用
       const APP_CMD = {
@@ -4572,6 +5572,99 @@ async function handleApi(req, res, url, sid) {
       exec(cmd, { windowsHide: true });
     }
     return json(res, { ok: true });
+  }
+
+  // ---- 解除文件占用：查占用进程并可强制释放 ----
+  const mUnlock = p.match(/^\/api\/file\/([\w-]+)\/unlock$/);
+  if (mUnlock && method === 'POST') {
+    const f = state.files.find(x => x.id === mUnlock[1]);
+    if (!f) return json(res, { error: 'not found' }, 404);
+    const abs = absPathOf(f);
+    const b = await readBody(req).catch(() => ({}));
+    const force = !!(b && b.force);
+
+    // 1. 快速检查：能否以读写方式打开（未被占用则秒回）
+    if (!isFileLocked(abs)) {
+      return json(res, { ok: true, locked: false, unlocked: true, processes: [] });
+    }
+
+    // 2. 被占用 → 用 Restart Manager 查占用进程
+    const procs = await getLockingProcesses(abs);
+
+    if (!procs || procs.length === 0) {
+      // 没查到具体进程（系统级锁/杀毒驱动层锁/查询失败）——只报占用状态
+      return json(res, { ok: true, locked: true, unlocked: false, processes: [], info: procs ? '' : '无法确定占用进程' });
+    }
+
+    // 3. 强制解除：结束占用进程（跳过自身 PID）
+    if (force) {
+      for (const proc of procs) {
+        if (proc.pid === process.pid) continue;
+        await killProcess(proc.pid);
+      }
+      await new Promise(r => setTimeout(r, 500));
+      const stillLocked = isFileLocked(abs);
+      return json(res, { ok: true, locked: stillLocked, unlocked: !stillLocked, processes: procs });
+    }
+
+    // 未强制：只报告占用进程，由用户决定是否强制
+    return json(res, { ok: true, locked: true, unlocked: false, processes: procs });
+  }
+
+  // ---- 自动解锁（关闭预览时调用）：释放本进程持有的句柄 + 结束本进程派生的 ffmpeg 等子进程 ----
+  const mAutoUnlock = p.match(/^\/api\/file\/([\w-]+)\/auto-unlock$/);
+  if (mAutoUnlock && method === 'POST') {
+    const f = state.files.find(x => x.id === mAutoUnlock[1]);
+    if (!f) return json(res, { ok: true });
+    const abs = absPathOf(f);
+    // 快速检查：没被占用就直接返回
+    if (!isFileLocked(abs)) return json(res, { ok: true, locked: false });
+    // 被占用 → 查占用进程；只结束本进程派生的子进程（ffmpeg/ffprobe/powershell），不动外部应用
+    const procs = await getLockingProcesses(abs);
+    if (procs && procs.length) {
+      const INTERNAL = /^(ffmpeg|ffprobe|powershell|cmd|conhost)/i;
+      for (const proc of procs) {
+        if (proc.pid === process.pid) continue;
+        if (INTERNAL.test(proc.name)) await killProcess(proc.pid);
+      }
+      await new Promise(r => setTimeout(r, 300));
+    }
+    return json(res, { ok: true, locked: isFileLocked(abs) });
+  }
+
+  // ---- 文件夹解除占用：遍历文件夹树内所有文件，查占用进程并可强制释放 ----
+  const mFolderUnlock = p.match(/^\/api\/folder\/([\w-]+)\/unlock$/);
+  if (mFolderUnlock && method === 'POST') {
+    const fid = mFolderUnlock[1];
+    const b = await readBody(req).catch(() => ({}));
+    const force = !!(b && b.force);
+    // 收集文件夹树内全部文件（含子孙文件夹）
+    const ids = folderTreeIds(fid);
+    const files = state.files.filter(x => ids.has(x.folderId) && !x.trashed);
+    const lockedFiles = [];
+    const allProcs = new Map();   // pid → name（跨文件去重）
+    for (const f of files) {
+      const abs = absPathOf(f);
+      if (!isFileLocked(abs)) continue;
+      const procs = await getLockingProcesses(abs);
+      lockedFiles.push({ id: f.id, name: f.name, processes: procs || [] });
+      if (procs) for (const pr of procs) allProcs.set(pr.pid, pr.name);
+    }
+    if (!lockedFiles.length) return json(res, { ok: true, locked: 0, processes: [] });
+    if (force) {
+      for (const [pid, name] of allProcs) {
+        if (pid === process.pid) continue;
+        await killProcess(pid);
+      }
+      await new Promise(r => setTimeout(r, 500));
+      // 重查确认
+      const stillLocked = lockedFiles.filter(lf => {
+        const f = files.find(x => x.id === lf.id);
+        return f && isFileLocked(absPathOf(f));
+      });
+      return json(res, { ok: true, locked: stillLocked.length, total: lockedFiles.length, processes: [...allProcs.entries()].map(([pid, name]) => ({ pid, name })) });
+    }
+    return json(res, { ok: true, locked: lockedFiles.length, total: files.length, processes: [...allProcs.entries()].map(([pid, name]) => ({ pid, name })), files: lockedFiles.map(x => x.name) });
   }
 
   // ---- 搜索（tantivy 式倒排索引 + BM25 相关性排序，同原版技术栈） ----
@@ -4600,7 +5693,7 @@ async function handleApi(req, res, url, sid) {
       const byHash = {};
       for (const f of arr) {
         let h;
-        try { h = crypto.createHash('md5').update(fs.readFileSync(path.join(FILES_DIR, f.path))).digest('hex'); }
+        try { h = crypto.createHash('md5').update(fs.readFileSync(absPathOf(f))).digest('hex'); }
         catch (e) { continue; }
         (byHash[h] = byHash[h] || []).push(f);
       }
@@ -4645,7 +5738,7 @@ async function handleApi(req, res, url, sid) {
     const f = state.files.find(x => x.id === mThumb[1]);
     const thumbPath = path.join(THUMBS_DIR, mThumb[1] + '.webp');
     if (f && !fs.existsSync(thumbPath)) await makeThumb(f);
-    if (fs.existsSync(thumbPath)) return serveFile(res, thumbPath, 'image/webp');
+    if (fs.existsSync(thumbPath)) return serveFile(res, thumbPath, 'image/webp', req);
     res.writeHead(200, { 'Content-Type': 'image/svg+xml' });
     return res.end(`<svg xmlns="http://www.w3.org/2000/svg" width="120" height="120"><rect width="120" height="120" rx="10" fill="#2a2d33"/><text x="60" y="66" font-size="14" fill="#7a7f87" text-anchor="middle">${(f ? f.ext : '?').toUpperCase().slice(0, 5)}</text></svg>`);
   }
@@ -4661,17 +5754,19 @@ async function handleApi(req, res, url, sid) {
     const ext = (f.ext || '').toLowerCase().replace(/[^a-z0-9]/g, '') || 'file';
     const cacheDir = path.join(THUMBS_DIR, '_icons');
     // 按文件 id 缓存：外壳给的是「缩略图或图标」（PPTX/DOCX 等每文件不同，如 PPT 首页预览），不能按扩展名共享
-    const out = path.join(cacheDir, f.id + '.png');
-    if (fs.existsSync(out)) return serveFile(res, out, 'image/png');
-    const ok = await extractShellIcon(path.join(FILES_DIR, f.path), out);
-    if (ok && fs.existsSync(out)) return serveFile(res, out, 'image/png');
+    // 版本后缀 v3：GetDIBits 白底压平重写（v2 的 GDI+ FromHbitmap 丢 alpha → 黑底黑框）后旧缓存必须失效重建
+    const out = path.join(cacheDir, f.id + '_v3.png');
+    if (fs.existsSync(out)) return serveFile(res, out, 'image/png', req);
+    const ok = await extractShellIcon(absPathOf(f), out);
+    if (ok && fs.existsSync(out)) return serveFile(res, out, 'image/png', req);
     return ph();
   }
-  const mRaw = p.match(/^\/api\/raw\/([\w-]+)$/);
+  // 可选文件名后缀段（/api/raw/:id/:fname）：仅为 3D 查看器（o3dv）按扩展名识别格式服务，忽略后缀直接出 :id 的文件
+  const mRaw = p.match(/^\/api\/raw\/([\w-]+)(?:\/[^/]+)?$/);
   if (mRaw) {
     const f = state.files.find(x => x.id === mRaw[1]);
     if (!f) { res.writeHead(404); return res.end(); }
-    return serveFile(res, path.join(FILES_DIR, f.path), MIME['.' + f.ext] || 'application/octet-stream', req);
+    return serveFile(res, absPathOf(f), MIME['.' + f.ext] || 'application/octet-stream', req);
   }
   // ---- 浏览器兼容预览（tif/psd/wma/ts 等解不动的格式自动转码后给浏览器） ----
   const mPrev = p.match(/^\/api\/preview\/([\w-]+)$/);
@@ -4687,7 +5782,7 @@ async function handleApi(req, res, url, sid) {
       return serveFile(res, out, mime, req);
     }
     // 转不动就回原文件（浏览器再试一次或报错，不影响其它格式）
-    return serveFile(res, path.join(FILES_DIR, f.path), MIME['.' + f.ext] || 'application/octet-stream', req);
+    return serveFile(res, absPathOf(f), MIME['.' + f.ext] || 'application/octet-stream', req);
   }
 
   // ---- 插件管理 ----
@@ -4755,7 +5850,7 @@ async function handleApi(req, res, url, sid) {
     const f = state.files.find(x => x.id === mDocx[1]);
     if (!f) return json(res, { error: 'not found' }, 404);
     try {
-      const text = await extractDocxText(path.join(FILES_DIR, f.path));
+      const text = await extractDocxText(absPathOf(f));
       return json(res, { ok: true, text });
     } catch (e) { return json(res, { error: e.message }, 500); }
   }
@@ -4765,7 +5860,7 @@ async function handleApi(req, res, url, sid) {
   if (mExif && method === 'GET') {
     const f = state.files.find(x => x.id === mExif[1]);
     if (!f) return json(res, { error: 'not found' }, 404);
-    const exif = await extractExif(path.join(FILES_DIR, f.path));
+    const exif = await extractExif(absPathOf(f));
     return json(res, { ok: true, exif });
   }
 
@@ -4774,7 +5869,7 @@ async function handleApi(req, res, url, sid) {
   if (mMediaInfo && method === 'GET') {
     const f = state.files.find(x => x.id === mMediaInfo[1]);
     if (!f) return json(res, { error: 'not found' }, 404);
-    const mi = await extractMediaInfo(path.join(FILES_DIR, f.path));
+    const mi = await extractMediaInfo(absPathOf(f));
     return json(res, {
       ok: true,
       duration: mi.duration != null ? mi.duration : (f.duration != null ? f.duration : null),
@@ -4790,9 +5885,10 @@ async function handleApi(req, res, url, sid) {
   if (mTrans && method === 'POST') {
     const f = state.files.find(x => x.id === mTrans[1]);
     if (!f) return json(res, { error: 'not found' }, 404);
+    if (isLinkEntry(f)) return json(res, { error: '网络链接文件不支持图片变换（不改动源端文件），请在源端编辑后再同步' }, 400);
     if (!sharp) return json(res, { error: '图片处理组件不可用' }, 500);
     const b = await readBody(req);
-    const src = path.join(FILES_DIR, f.path);
+    const src = absPathOf(f);
     try {
       let img = sharp(src, { density: 96 });
       // 裁剪：选区为原图像素坐标（查看器裁剪框换算后传入），先裁剪再旋转/翻转
@@ -4809,6 +5905,10 @@ async function handleApi(req, res, url, sid) {
       if (b.flip) img = img.flip();
       if (b.flop) img = img.flop();
       if (b.brightness && Number(b.brightness) !== 1) img = img.modulate({ brightness: Number(b.brightness) });
+      // 调整尺寸：宽高都给=精确缩放（对话框锁定比例时换算后传精确值）；只给一边=按比例适配
+      const rw = Math.round(Number(b.resize && b.resize.width)) || null, rh = Math.round(Number(b.resize && b.resize.height)) || null;
+      if (rw && rh) img = img.resize(rw, rh, { fit: 'fill' });
+      else if (rw || rh) img = img.resize(rw, rh, { fit: 'inside', withoutEnlargement: false });
       const tmp = src + '.xfm.tmp';
       const fmt = (f.ext || '').toLowerCase();
       if (fmt === 'jpg' || fmt === 'jpeg') await img.jpeg({ quality: 92 }).toFile(tmp);
@@ -4827,12 +5927,25 @@ async function handleApi(req, res, url, sid) {
     } catch (e) { return json(res, { error: e.message }, 500); }
   }
 
+  // ---- 文件去重（dedup 插件）：扫描重复组 / 合并（保留其一，其余永久删除并归并元数据） / 忽略组 ----
+  if (p === '/api/dedup/scan' && method === 'POST') {
+    return json(res, await mcpCallTool('find_duplicates', {}));
+  }
+  if (p === '/api/dedup/merge' && method === 'POST') {
+    const b = await readBody(req);
+    return json(res, await mcpCallTool('merge_duplicates', { keep_id: b.keepId, remove_ids: b.removeIds }));
+  }
+  if (p === '/api/dedup/ignore' && method === 'POST') {
+    const b = await readBody(req);
+    return json(res, await mcpCallTool('ignore_duplicates', { key: b.key, reset: !!b.reset }));
+  }
+
   // ---- 音频：把内嵌封面设为缩略图（"首选封面作为音频缩略图"） ----
   const mAudCov = p.match(/^\/api\/file\/([\w-]+)\/audio-cover$/);
   if (mAudCov && method === 'POST') {
     const f = state.files.find(x => x.id === mAudCov[1]);
     if (!f) return json(res, { error: 'not found' }, 404);
-    const src = path.join(FILES_DIR, f.path);
+    const src = absPathOf(f);
     const outPng = path.join(APPDATA, 'audio-cover-' + f.id + '.png');
     try {
       if (ffmpegPath) await runBin(ffmpegPath, ['-y', '-i', src, '-map', '0:v', '-frames:v', '1', outPng]);
@@ -4950,7 +6063,7 @@ async function handleApi(req, res, url, sid) {
   if (mText && method === 'GET') {
     const f = state.files.find(x => x.id === mText[1]);
     if (!f) return json(res, { error: 'not found' }, 404);
-    const buf = await fsp.readFile(path.join(FILES_DIR, f.path));
+    const buf = await fsp.readFile(absPathOf(f));
     // 自动识别 BOM
     let enc = q.get('enc') || '';
     if (!enc && buf.length > 1 && buf[0] === 0xFF && buf[1] === 0xFE) enc = 'utf-16';
@@ -4960,7 +6073,7 @@ async function handleApi(req, res, url, sid) {
     const f = state.files.find(x => x.id === mText[1]);
     if (!f) return json(res, { error: 'not found' }, 404);
     const b = await readBody(req);
-    const abs = path.join(FILES_DIR, f.path);
+    const abs = absPathOf(f);
     await writeTextFile(abs, String(b.content ?? ''), b.encoding || 'utf-8');
     const st = await fsp.stat(abs);
     f.size = st.size; f.mtime = st.mtimeMs;
@@ -4996,7 +6109,7 @@ async function handleApi(req, res, url, sid) {
     const f = state.files.find(x => x.id === mEpub[1]);
     if (!f) return json(res, { error: 'not found' }, 404);
     if (!state.settings.plugins.epub) return json(res, { error: 'EPUB 预览插件已停用' }, 400);
-    try { return json(res, Object.assign({ ok: true }, await extractEpub(path.join(FILES_DIR, f.path)))); }
+    try { return json(res, Object.assign({ ok: true }, await extractEpub(absPathOf(f)))); }
     catch (e) { return json(res, { error: e.message }, 500); }
   }
 
@@ -5008,7 +6121,7 @@ async function handleApi(req, res, url, sid) {
     if (!state.settings.plugins.pptxview) return json(res, { error: 'PPTX 预览插件已停用' }, 400);
     try {
       // 文本抽取（旧 .ppt 二进制抽不了 → 空数组）；幻灯片图片经 PowerPoint COM 导出（失败则只剩文本）
-      const texts = await extractPptx(path.join(FILES_DIR, f.path)).catch(() => []);
+      const texts = await extractPptx(absPathOf(f)).catch(() => []);
       const names = await ensurePptSlides(f).catch(() => []);
       const slides = names.length
         ? names.map((n, i) => ({ index: i + 1, img: `/api/pptx/${f.id}/slide/${i + 1}`, texts: (texts[i] && texts[i].texts) || [] }))
@@ -5052,8 +6165,60 @@ async function handleApi(req, res, url, sid) {
     const f = state.files.find(x => x.id === mXlsx[1]);
     if (!f) return json(res, { error: 'not found' }, 404);
     if (!state.settings.plugins.xlsxview) return json(res, { error: 'XLSX 预览插件已停用' }, 400);
-    try { return json(res, { ok: true, sheets: await extractXlsx(path.join(FILES_DIR, f.path)) }); }
+    try { return json(res, { ok: true, sheets: await extractXlsx(absPathOf(f)) }); }
     catch (e) { return json(res, { error: e.message }, 500); }
+  }
+
+  // ---- 压缩包查看（archive-viewer：列目录 / 流式读单文件 / 解压到指定路径，全程不落盘） ----
+  const mArcList = p.match(/^\/api\/archive\/list\/([\w-]+)$/);
+  if (mArcList && method === 'GET') {
+    const f = state.files.find(x => x.id === mArcList[1]);
+    if (!f) return json(res, { error: 'not found' }, 404);
+    if (state.settings.plugins.archiveview === false) return json(res, { error: '压缩包查看插件已停用' }, 400);
+    const miss = z7Missing();
+    if (miss) return json(res, { error: miss }, 500);
+    try {
+      const r = await archiveList(f.name, absPathOf(f));
+      return json(res, Object.assign({ ok: true, name: f.name }, r));
+    } catch (e) { return json(res, { error: e.message }, 500); }
+  }
+  const mArcEntry = p.match(/^\/api\/archive\/entry\/([\w-]+)$/);
+  if (mArcEntry && method === 'GET') {
+    const f = state.files.find(x => x.id === mArcEntry[1]);
+    if (!f) return json(res, { error: 'not found' }, 404);
+    if (state.settings.plugins.archiveview === false) return json(res, { error: '压缩包查看插件已停用' }, 400);
+    const miss = z7Missing();
+    if (miss) return json(res, { error: miss }, 500);
+    const entry = q.get('e') || '';
+    if (!entry || entry.length > 2048) return json(res, { error: '条目参数无效' }, 400);
+    // 条目名不落盘只做转发；防御性拒绝绝对路径/上跳/控制字符（压缩包内恶意名）
+    if (/^([a-z]:|\/|\\\\)/i.test(entry) || /(^|\/)\.\.(\/|$)/.test(entry) || /[\r\n\0]/.test(entry)) {
+      return json(res, { error: '条目路径不安全' }, 400);
+    }
+    const base = entry.split('/').pop();
+    const mime = MIME['.' + (base.split('.').pop() || '').toLowerCase()] || 'application/octet-stream';
+    archiveEntryStream(f.name, absPathOf(f), entry, res, mime, q.get('dl') ? base : '');
+    return;
+  }
+  if (p === '/api/archive/extract' && method === 'POST') {
+    const b = await readBody(req);
+    const f = state.files.find(x => x.id === b.id);
+    if (!f) return json(res, { error: 'not found' }, 404);
+    const miss = z7Missing();
+    if (miss) return json(res, { error: miss }, 500);
+    const dest = String(b.dest || '').trim();
+    // 解压路径：盘符绝对路径或 UNC（\\server\share），允许局域网把包解到其它电脑的共享目录
+    const isAbs = /^[a-z]:[\\/]/i.test(dest) || /^[\\/]{2}[^\\/]+[\\/][^\\/]/.test(dest);
+    if (!isAbs || /[\r\n\0]/.test(dest)) return json(res, { error: '解压路径须是绝对路径（如 D:\\解压 或 \\\\电脑\\共享\\目录）' }, 400);
+    if (!fs.existsSync(path.dirname(dest)) && !fs.existsSync(dest)) {
+      // 根目录/UNC 共享根不允许递归乱建：只允许新建末级目录，父目录必须已存在
+      return json(res, { error: '解压路径的上级目录不存在，请先创建' }, 400);
+    }
+    const entries = Array.isArray(b.entries) ? b.entries : [];
+    try {
+      await archiveExtractTo(f.name, absPathOf(f), dest, entries);
+      return json(res, { ok: true, dest });
+    } catch (e) { return json(res, { error: e.message }, 500); }
   }
 
   // ---- HDRI 预览（HDR / EXR / Radiance 环境贴图，带曝光控制） ----
@@ -5066,7 +6231,7 @@ async function handleApi(req, res, url, sid) {
     const base = path.join(PREVIEWS_DIR, f.id + '.hdri.png');
     try {
       if (!fs.existsSync(base) || fs.statSync(base).size === 0) {
-        const src = path.join(FILES_DIR, f.path);
+        const src = absPathOf(f);
         let made = false;
         const tmp = base + '.tmp.png';
         try { await sharp(src, { density: 96 }).png().toFile(tmp); made = true; } catch {}
@@ -5119,7 +6284,7 @@ async function handleApi(req, res, url, sid) {
     const dpi = Math.max(24, Math.min(300, +q.get('dpi') || 96));
     const outPng = path.join(PREVIEWS_DIR, f.id + '.p' + page + (dpi !== 96 ? '.d' + dpi : '') + '.png');
     if (!(fs.existsSync(outPng) && fs.statSync(outPng).size > 0)) {
-      if (!(await pdfRenderPage(path.join(FILES_DIR, f.path), page, dpi, outPng))) {
+      if (!(await pdfRenderPage(absPathOf(f), page, dpi, outPng))) {
         return json(res, { error: 'PDF 渲染失败（pdfcraft-cli 不可用或渲染出错）' }, 500);
       }
     }
@@ -5150,7 +6315,7 @@ async function handleApi(req, res, url, sid) {
     const b = await readBody(req);
     const f = state.files.find(x => x.id === b.id);
     if (!f) return json(res, { error: 'not found' }, 404);
-    const src = path.join(FILES_DIR, f.path);
+    const src = absPathOf(f);
     const fontDir = path.join(process.env.LOCALAPPDATA || '', 'Microsoft', 'Windows', 'Fonts');
     const dst = path.join(fontDir, f.name);
     const regName = path.basename(f.name, path.extname(f.name)) + ` (${({ ttf: 'TrueType', ttc: 'TrueType', otf: 'OpenType', otc: 'OpenType' })[(f.ext || '').toLowerCase()] || 'TrueType'})`;
@@ -5180,7 +6345,7 @@ async function handleApi(req, res, url, sid) {
       const f = state.files.find(x => x.id === id);
       if (!f || f.type !== 'image') { failed.push(id); continue; }
       try {
-        let img = sharp(path.join(FILES_DIR, f.path), { density: 96 }).rotate();
+        let img = sharp(absPathOf(f), { density: 96 }).rotate();
         if (b.width || b.height) img = img.resize(+b.width || null, +b.height || null, { fit: 'inside', withoutEnlargement: true });
         const base = f.name.replace(/\.[^.]+$/, '');
         const srcDir = path.dirname(f.path);
@@ -5220,7 +6385,7 @@ async function handleApi(req, res, url, sid) {
       const f = state.files.find(x => x.id === id);
       if (!f || f.type !== 'image') { failed.push(id); continue; }
       try {
-        const abs = path.join(FILES_DIR, f.path);
+        const abs = absPathOf(f);
         before += f.size;
         const tmp = abs + '.cmp.tmp';
         const fmt = (f.ext || '').toLowerCase();
@@ -5268,13 +6433,14 @@ async function handleApi(req, res, url, sid) {
       idx++;
       if (name === target.name) continue;
       if (f) {
-        const oldPath = path.join(FILES_DIR, f.path);
+        if (isLinkEntry(f)) { f.name = name; f.ext = (path.extname(name).slice(1) || '').toLowerCase(); f.type = typeOf(f.ext); renamed++; continue; }   // 链接条目：只改连接显示名，不动源文件
+        const oldPath = absPathOf(f);
         const newRel = f.path.replace(/[^/\\]*$/, name);
         try { await fsp.rename(oldPath, path.join(FILES_DIR, newRel)); f.path = newRel; f.name = name; f.ext = (path.extname(name).slice(1) || '').toLowerCase(); f.type = typeOf(f.ext); renamed++; } catch {}
       } else {
         const oldRel = folderRelPath(folder.id);
         folder.name = name;
-        if (LIB_MODE === 'standard' && oldRel) {
+        if (LIB_MODE === 'standard' && oldRel && scopeOf(folder) === 'local') {   // 网络命名空间文件夹：只改索引显示名
           try { fs.renameSync(path.join(FILES_DIR, oldRel), path.join(FILES_DIR, folderRelPath(folder.id))); } catch {}
         }
         renamed++;
@@ -5336,7 +6502,7 @@ async function handleApi(req, res, url, sid) {
         content = [{ type: 'text', text: prompt + info }];
         try {
           const th = path.join(THUMBS_DIR, f.id + '.webp');
-          const src = fs.existsSync(th) && fs.statSync(th).size > 0 ? th : path.join(FILES_DIR, f.path);
+          const src = fs.existsSync(th) && fs.statSync(th).size > 0 ? th : absPathOf(f);
           const st = fs.statSync(src);
           if (st.size < 4 * 1048576) {
             const mime = src.endsWith('.webp') ? 'image/webp' : (MIME['.' + f.ext] || 'image/jpeg');
@@ -5495,7 +6661,10 @@ async function handleApi(req, res, url, sid) {
   if (p === '/api/library/rebuild' && method === 'POST') {
     if (LIB_MODE === 'standard') {
       const r = await syncStandardLib();
-      return json(res, { ok: true, total: state.files.length, added: r.added, removed: r.removed });
+      // 同步功能扩展：同步网盘（接口留口）与局域网内文件夹的索引数据
+      const lanSyncR = await syncLanRoots(false).catch(() => []);
+      const cloudSyncR = await syncCloudDrives().catch(() => []);
+      return json(res, { ok: true, total: state.files.length, added: r.added, removed: r.removed, lanSync: lanSyncR, cloudSync: cloudSyncR });
     }
     const names = await fsp.readdir(FILES_DIR).catch(() => []);
     const byPath = new Map(state.files.map(x => [x.path, x]));
@@ -5576,7 +6745,7 @@ async function handleApi(req, res, url, sid) {
       if (dest) {
         if (fs.existsSync(dest)) { name = uniqName(path.dirname(dest), name); dest = path.join(path.dirname(dest), name); }
         try {
-          await fsp.rename(path.join(FILES_DIR, f.path), dest);
+          await fsp.rename(absPathOf(f), dest);
           f.path = path.relative(FILES_DIR, dest);
           f.name = name;
           f.nameTags = nt;
@@ -5615,7 +6784,7 @@ async function handleApi(req, res, url, sid) {
       const needDim = (f.type === 'image' || f.type === 'video') && (f.width == null || f.height == null);
       const needDur = (f.type === 'video' || f.type === 'audio') && f.duration == null;
       if (!needDim && !needDur) { skipped++; continue; }
-      const abs = path.join(FILES_DIR, f.path);
+      const abs = absPathOf(f);
       const add = {};
       try {
         if (f.type === 'image') {
@@ -5713,7 +6882,7 @@ const server = http.createServer(async (req, res) => {
     catch { fp = path.join(WEB_DIR, 'index.html'); }
     if (!fp.startsWith(WEB_DIR)) { res.writeHead(403); return res.end(); }
     if (!fs.existsSync(fp) || fs.statSync(fp).isDirectory()) fp = path.join(WEB_DIR, 'index.html');
-    serveFile(res, fp, MIME[path.extname(fp).toLowerCase()]);
+    serveFile(res, fp, MIME[path.extname(fp).toLowerCase()], req);
   } catch (e) {
     console.error(e);
     json(res, { error: e.message }, 500);

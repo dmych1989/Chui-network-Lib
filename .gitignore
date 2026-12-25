@@ -17,7 +17,12 @@ _fmt_test/
 .screenshots/
 .trae-html-share-packages/
 Pixcall-1.0.56-android/
+Pixcall-1.0.60-android/
+Pixcall-*-android.zip
 
 # 日志与临时文件
 *.log
 *.tmp
+
+# macOS
+.DS_Store

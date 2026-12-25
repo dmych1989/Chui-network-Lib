@@ -1,0 +1,70 @@
+{
+  "id": "3d-viewer",
+  "name": "%name%",
+  "description": "%description%",
+  "version": "0.2.2",
+  "author": "Pixcall",
+  "homepage": "https://pixcall.com",
+  "icon": "icons/icon.png",
+  "minimum_core_version": "0.9.6",
+  "manifest_version": 2,
+  "l10n": "./l10n",
+  "default_locale": "en",
+  "categories": [
+    "viewer"
+  ],
+  "contributes": {
+    "viewers": [
+      {
+        "title": "%name%",
+        "entry": "index.html",
+        "file_types": [
+          "application/step",
+          "application/x-amf",
+          "application/x-ifc",
+          "image/x-3ds",
+          "model/3dm",
+          "model/3mf",
+          "model/bim",
+          "model/brep",
+          "model/fbx",
+          "model/gltf-binary",
+          "model/gltf+json",
+          "model/ifc",
+          "model/iges",
+          "model/obj",
+          "model/off",
+          "model/ply",
+          "model/stl",
+          "model/vnd.3dm",
+          "model/vnd.collada+xml",
+          "model/vrml"
+        ],
+        "extensions": [
+          "3dm",
+          "3ds",
+          "3mf",
+          "amf",
+          "bim",
+          "brep",
+          "brp",
+          "dae",
+          "fbx",
+          "fcstd",
+          "glb",
+          "gltf",
+          "ifc",
+          "iges",
+          "igs",
+          "obj",
+          "off",
+          "ply",
+          "step",
+          "stl",
+          "stp",
+          "wrl"
+        ]
+      }
+    ]
+  }
+}
