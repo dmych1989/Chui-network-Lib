@@ -5550,11 +5550,58 @@ async function handleApi(req, res, url, sid) {
   if (p === '/api/reveal' && method === 'POST') {
     const b = await readBody(req);
     const f = state.files.find(x => x.id === b.id);
-    if (f && process.platform === 'win32') {
-      // spawn 参数数组不走 shell：exec shell 形式带空格/特殊字符路径会被 cmd 转义搞坏，表现为「点了没反应」
-      spawn('explorer.exe', ['/select,', absPathOf(f).replace(/\//g, '\\')], { windowsHide: true, detached: true }).on('error', () => {});
-    }
-    return json(res, { ok: true });
+    if (!f || process.platform !== 'win32') return json(res, { ok: false, error: '仅 Windows 支持在资源管理器中定位' });
+    const abs = absPathOf(f).replace(/\//g, '\\');
+    // 实测（E:\chui_test\reveal_probe4.js）：explorer.exe /select, 的两参/单参/单参带引号
+    // 三种形式在本机全部静默无窗口（右键定位=点了没反应）。改用 Win32 官方
+    // SHOpenFolderAndSelectItems：打开所在文件夹并选中文件，本机/UNC 通用。
+    // C# 源码不含单引号，整体作 PS 单引号字符串安全
+    const csharp = 'using System;using System.Text;using System.Runtime.InteropServices;public class Rv{'
+      + '[DllImport("shell32.dll",CharSet=CharSet.Unicode)]public static extern IntPtr ILCreateFromPathW(string p);'
+      + '[DllImport("shell32.dll")]public static extern IntPtr ILFindChild(IntPtr p,IntPtr c);'
+      + '[DllImport("shell32.dll")]public static extern int SHOpenFolderAndSelectItems(IntPtr pidlFolder,uint cidl,IntPtr[] apidl,uint dwFlags);'
+      + '[DllImport("shell32.dll")]public static extern void ILFree(IntPtr p);'
+      + '[DllImport("user32.dll")]public static extern bool EnumWindows(EnumWindowsCb cb,IntPtr l);'
+      + '[DllImport("user32.dll",CharSet=CharSet.Unicode)]public static extern int GetWindowTextW(IntPtr h,StringBuilder s,int n);'
+      + '[DllImport("user32.dll")]public static extern bool SetForegroundWindow(IntPtr h);'
+      + '[DllImport("user32.dll")]public static extern bool ShowWindow(IntPtr h,int n);'
+      + '[DllImport("user32.dll")]public static extern bool IsIconic(IntPtr h);'
+      + 'public delegate bool EnumWindowsCb(IntPtr h,IntPtr l);'
+      + 'public static IntPtr Found;public static string Want;'
+      + 'public static bool Cb(IntPtr h,IntPtr l){var sb=new StringBuilder(512);GetWindowTextW(h,sb,512);string t=sb.ToString();'
+      + 'if(t.Length>0 && t.IndexOf(Want,StringComparison.OrdinalIgnoreCase)>=0){Found=h;return false;}return true;}'
+      + 'public static void Foreground(IntPtr h){if(h!=IntPtr.Zero){if(IsIconic(h))ShowWindow(h,9);SetForegroundWindow(h);}}'
+      // 定位后显式前置：Win11 常把新目录并入既有窗口的后台标签，表现为「点了没反应」
+      + 'public static int Activate(string folderName){Found=IntPtr.Zero;Want=folderName;EnumWindows(Cb,IntPtr.Zero);'
+      + 'if(Found==IntPtr.Zero)return 0;Foreground(Found);return 1;}'
+      + 'public static int Reveal(string path){'
+      + 'IntPtr item=ILCreateFromPathW(path);if(item==IntPtr.Zero)return -2;'
+      + 'IntPtr par=ILCreateFromPathW(System.IO.Path.GetDirectoryName(path));'
+      + 'if(par!=IntPtr.Zero){IntPtr rel=ILFindChild(par,item);if(rel!=IntPtr.Zero){'
+      + 'int hr=SHOpenFolderAndSelectItems(par,1,new IntPtr[]{rel},0);ILFree(par);ILFree(item);return hr;}}'
+      + 'int hr2=SHOpenFolderAndSelectItems(item,0,null,0);if(par!=IntPtr.Zero)ILFree(par);ILFree(item);return hr2;}'
+      + 'public static int Exists(string path){return System.IO.File.Exists(path)||System.IO.Directory.Exists(path)?1:0;}}';
+    const q = s => String(s).replace(/'/g, "''");
+    const folderName = path.basename(path.dirname(abs));
+    const ps = `Add-Type -TypeDefinition '${csharp}';`
+      + `$hr=if([Rv]::Exists('${q(abs)}') -eq 0){'NOTFOUND'}else{[Rv]::Reveal('${q(abs)}').ToString()};`
+      + `$fn='${q(folderName)}';`
+      // 优先 COM 按 LocationName 精确匹配（含后台标签拿 HWND），退化到标题模糊匹配
+      + `$sh=New-Object -ComObject Shell.Application;`
+      + `$w=@($sh.Windows())|Where-Object{$_.LocationName -like ('*'+$fn+'*')}|Select-Object -First 1;`
+      + `if($w){[Rv]::Foreground([IntPtr]$w.HWND)}else{$null=[Rv]::Activate($fn)};`
+      + "if($hr -eq '0'){'OK'}else{$hr}";
+    const ps1 = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand',
+      Buffer.from(ps, 'utf16le').toString('base64')], { windowsHide: true });
+    let out = '', errOut = '', done = false;
+    const reply = o => { if (!done) { done = true; json(res, o); } };
+    ps1.stdout.on('data', d => out += d);
+    ps1.stderr.on('data', d => errOut += d);
+    ps1.on('error', e => reply({ ok: false, error: e.message }));
+    ps1.on('close', () => reply(/\bOK\b/.test(out.trim())
+      ? { ok: true }
+      : { ok: false, error: /NOTFOUND/.test(out) ? '文件不存在，可能已被移动或删除' : (errOut.trim() || `定位失败(${out.trim() || '无输出'})`) }));
+    return;
   }
   if (p === '/api/open' && method === 'POST') {
     const b = await readBody(req);
