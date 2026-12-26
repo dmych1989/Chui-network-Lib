@@ -2010,6 +2010,164 @@ async function convertPathModel3d(src) {
   return { format: r.format, path: r.path };
 }
 
+// ---------- SolidWorks 转 STEP（SLDPRT/SLDASM → STEP，供内嵌 3d-viewer/occt-import-js 前端解析） ----------
+// 通道实测结论（勿改道）：PowerShell 直连 COM 所有方法报 TYPE_E_ELEMENTNOTFOUND、VBScript 迟绑定 OpenDoc6 报 err=13，
+// 唯一可行通道是强类型 C#（Add-Type 引用 api\redist 互操作程序集，调用前先 LoadFrom 预载，否则运行时找不到程序集）。
+// 本机 SOLIDWORKS 2020 实测仅 STEP 导出可用（glTF=扩展名无效、STL/x_t/3mf=通用保存错误）。
+const SW_EXTS = new Set(['sldprt', 'sldasm']);
+const SW_PS_SCRIPT = String.raw`$ErrorActionPreference = 'Stop'
+$redist = 'C:\Program Files\SOLIDWORKS Corp\SOLIDWORKS\api\redist'
+[void][System.Reflection.Assembly]::LoadFrom((Join-Path $redist 'SolidWorks.Interop.sldworks.dll'))
+[void][System.Reflection.Assembly]::LoadFrom((Join-Path $redist 'SolidWorks.Interop.swconst.dll'))
+Add-Type -ReferencedAssemblies (Join-Path $redist 'SolidWorks.Interop.sldworks.dll'), (Join-Path $redist 'SolidWorks.Interop.swconst.dll') -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+using SolidWorks.Interop.sldworks;
+using SolidWorks.Interop.swconst;
+
+public class SwStep {
+  public static void Run(string src, string outPath, int docType, string resultPath) {
+    ISldWorks sw = null;
+    try { sw = (ISldWorks)Marshal.GetActiveObject("SldWorks.Application"); } catch { }
+    if (sw == null) {
+      try { sw = (ISldWorks)Activator.CreateInstance(Type.GetTypeFromProgID("SldWorks.Application")); }
+      catch (Exception e) { W(resultPath, "{\"ok\":false,\"stage\":\"create\",\"msg\":\"" + Esc(e.Message) + "\"}"); return; }
+    }
+    string rev = "";
+    for (int i = 0; i < 90; i++) {
+      try { rev = sw.RevisionNumber(); if (!string.IsNullOrEmpty(rev)) break; } catch { }
+      System.Threading.Thread.Sleep(2000);
+    }
+    if (string.IsNullOrEmpty(rev)) { W(resultPath, "{\"ok\":false,\"stage\":\"ready\",\"msg\":\"SolidWorks \u542f\u52a8\u8d85\u65f6\"}"); return; }
+    int e1 = 0, w1 = 0;
+    IModelDoc2 doc = null;
+    try { doc = sw.OpenDoc6(src, docType, (int)swOpenDocOptions_e.swOpenDocOptions_Silent, "", ref e1, ref w1); }
+    catch (Exception ex) { W(resultPath, "{\"ok\":false,\"stage\":\"open\",\"rev\":\"" + Esc(rev) + "\",\"e1\":" + e1 + ",\"msg\":\"" + Esc(ex.Message) + "\"}"); return; }
+    if (doc == null) { W(resultPath, "{\"ok\":false,\"stage\":\"open\",\"rev\":\"" + Esc(rev) + "\",\"e1\":" + e1 + ",\"w1\":" + w1 + "}"); return; }
+    int e2 = 0, w2 = 0;
+    bool ok = false;
+    try { ok = doc.Extension.SaveAs(outPath, 0, (int)swSaveAsOptions_e.swSaveAsOptions_Silent, null, ref e2, ref w2); }
+    catch (Exception ex) {
+      W(resultPath, "{\"ok\":false,\"stage\":\"save\",\"rev\":\"" + Esc(rev) + "\",\"e2\":" + e2 + ",\"msg\":\"" + Esc(ex.Message) + "\"}");
+      try { sw.CloseDoc(doc.GetTitle()); } catch { }
+      return;
+    }
+    if (!ok || !System.IO.File.Exists(outPath)) {
+      W(resultPath, "{\"ok\":false,\"stage\":\"save\",\"rev\":\"" + Esc(rev) + "\",\"e2\":" + e2 + ",\"w2\":" + w2 + "}");
+    } else {
+      W(resultPath, "{\"ok\":true,\"rev\":\"" + Esc(rev) + "\",\"e2\":" + e2 + ",\"w2\":" + w2 + "}");
+    }
+    // CloseDoc 放最后：大装配关闭可能长时间挂起（实测 643MB 装配体），结果已落盘不再受影响
+    try { sw.CloseDoc(doc.GetTitle()); } catch { }  }
+  static void W(string p, string s) {
+    try { System.IO.File.WriteAllText(p, s, new System.Text.UTF8Encoding(false)); } catch { }
+  }
+  static string Esc(string s) {
+    return (s ?? "").Replace("\\", "\\\\").Replace("\"", "\\\"");
+  }
+}
+'@
+[SwStep]::Run($env:SW_SRC, $env:SW_OUT, [int]$env:SW_DOCTYPE, $env:SW_RESULT)`;
+// SW COM 自动化必须串行（同一 SW 实例并发 OpenDoc6 会互相干扰），独立于 extSlot 的 2 并发闸
+let swChain = Promise.resolve();
+function swSlot(fn) {
+  const run = swChain.then(fn, fn);
+  swChain = run.then(() => {}, () => {});
+  return run;
+}
+// 跑一次 SW 转换：powershell -EncodedCommand（UTF-16LE base64，中文路径安全）+ env 传参，结果经 SW_RESULT JSON 文件回传
+function runSwConvert(src, outStep, docType) {
+  return new Promise(resolve => {
+    const resultFile = outStep + '.result.json';
+    try { fs.unlinkSync(resultFile); } catch {}
+    let done = false, timer;
+    const finish = v => { if (!done) { done = true; clearTimeout(timer); resolve(v); } };
+    let p;
+    try {
+      p = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(SW_PS_SCRIPT, 'utf16le').toString('base64')], {
+        windowsHide: true,
+        env: { ...process.env, SW_SRC: src, SW_OUT: outStep, SW_DOCTYPE: String(docType), SW_RESULT: resultFile }
+      });
+    } catch (e) { return finish({ ok: false, stage: 'spawn', msg: e.message }); }
+    let out = '', err = '';
+    p.stdout?.on('data', d => out += d);
+    p.stderr?.on('data', d => err += d);
+    timer = setTimeout(() => {
+      // 超时前先收割已落盘的结果（结果回写在 CloseDoc 之前，大装配关文档挂起时结果可能已写好）
+      try {
+        const j = JSON.parse(fs.readFileSync(resultFile, 'utf8'));
+        if (j && j.ok) return finish(j);
+      } catch {}
+      try { p.kill(); } catch {}
+      finish({ ok: false, stage: 'timeout', msg: 'SolidWorks 转换超时（30 分钟）' });
+    }, 1800000);
+    p.on('error', e => finish({ ok: false, stage: 'spawn', msg: e.message }));
+    p.on('close', () => {
+      try { finish(JSON.parse(fs.readFileSync(resultFile, 'utf8'))); }
+      catch { finish({ ok: false, stage: 'script', msg: (err || out || '转换脚本无输出').trim().slice(0, 300) }); }
+    });
+  });
+}
+// SW 打开失败错误码 → 人话（swFileLoadError_e 位标志）
+function swLoadErrText(e1) {
+  const n = +e1 || 0;
+  if (n & 8192) return '本机 SolidWorks 版本过旧，无法打开该文件（文件由更高版本保存）';
+  if (n & 2) return 'SolidWorks 找不到该文件';
+  return 'SolidWorks 打开失败（错误码 ' + n + '）';
+}
+const sldJobs = new Map();   // 同文件并发请求合流到同一次转换
+// STEP 几何标记扫描（流式分块）：大装配 STEP 可达数百 MB，整读进字符串会超 V8 字符串上限
+async function stepHasGeometry(p) {
+  const fd = await fsp.open(p, 'r');
+  try {
+    const buf = Buffer.alloc(1 << 20);
+    let tail = '';
+    for (;;) {
+      const { bytesRead } = await fd.read(buf, 0, buf.length, null);
+      if (!bytesRead) break;
+      const s = tail + buf.toString('latin1', 0, bytesRead);
+      if (/ADVANCED_FACE|MANIFOLD_SOLID_BREP|SHELL_BASED_SURFACE_MODEL/.test(s)) return true;
+      tail = s.slice(-32);   // 跨块重叠，避免标记被块边界切断
+    }
+    return false;
+  } finally { await fd.close(); }
+}
+async function convertEntrySld(f) {
+  // 条目 → 缓存于 PREVIEWS_DIR/{id}.step；源文件更新（mtime）后重新生成
+  const ext = (f.ext || '').toLowerCase();
+  if (!SW_EXTS.has(ext)) throw new Error('不支持的 SolidWorks 格式（支持 sldprt/sldasm）');
+  const src = absPathOf(f);
+  if (!fs.existsSync(src)) throw new Error('源文件不存在');
+  const srcStat = fs.statSync(src);
+  const out = path.join(PREVIEWS_DIR, f.id + '.step');
+  if (fs.existsSync(out) && fs.statSync(out).size > 0 && fs.statSync(out).mtimeMs >= srcStat.mtimeMs) {
+    return { format: 'step', path: out, cached: true };
+  }
+  if (sldJobs.has(f.id)) return sldJobs.get(f.id);
+  const job = (async () => {
+    const tmp = out + '.tmp.step';
+    forceUnlink(tmp);
+    const docType = ext === 'sldasm' ? 2 : 1;   // swDocASSEMBLY=2 / swDocPART=1
+    const r = await swSlot(() => runSwConvert(src, tmp, docType));
+    if (!r.ok) {
+      forceUnlink(tmp);
+      if (r.stage === 'open' && r.e1) throw new Error(swLoadErrText(r.e1));
+      if (r.stage === 'save') throw new Error('SolidWorks 保存 STEP 失败（错误码 ' + (r.e2 || 0) + '）' + (r.msg ? '：' + r.msg : ''));
+      throw new Error('SolidWorks 转换失败' + (r.msg ? '：' + r.msg : '（错误码 ' + (r.e1 || r.e2 || 0) + '）'));
+    }
+    // STEP 无几何实体检测：能打开但导出空零件（实测部分模型只有空几何）→ 报「无可显示」而不是黑屏
+    if (!(await stepHasGeometry(tmp))) {
+      forceUnlink(tmp);
+      throw new Error('无可显示实体几何（模型为空或仅含参考几何）');
+    }
+    forceUnlink(out);
+    try { await fsp.rename(tmp, out); } catch { fs.copyFileSync(tmp, out); forceUnlink(tmp); }
+    return { format: 'step', path: out, cached: false };
+  })();
+  sldJobs.set(f.id, job);
+  try { return await job; } finally { sldJobs.delete(f.id); }
+}
+
 // 读 EXIF 拍摄参数（相机/快门/光圈/ISO/镜头/GPS 等）：用 ImageMagick 提取
 async function extractExif(src) {
   if (!fs.existsSync(IM_CONVERT)) return {};
@@ -2339,6 +2497,19 @@ async function makeThumbNow(file) {
       } catch {}
       try { fs.renameSync(icoTmp, thumbPath); return true; } catch {}
     }
+  }
+  // SolidWorks 模型/图纸（SLDPRT/SLDASM/SLDDRW）：外壳缩略图就是 SolidWorks 渲染的真实模型预览图 → webp
+  if (['sldprt', 'sldasm', 'slddrw'].includes((file.ext || '').toLowerCase())) {
+    const icoTmp = thumbPath + '.icotmp.png';
+    if (await extractShellIcon(src, icoTmp)) {
+      try {
+        await sharp(icoTmp).resize(400, 400, { fit: 'inside', withoutEnlargement: true }).webp({ quality: 82 }).toFile(thumbPath);
+        fsp.unlink(icoTmp).catch(() => {});
+        return true;
+      } catch {}
+      try { fs.renameSync(icoTmp, thumbPath); return true; } catch {}
+    }
+    return false;
   }
   const rawExts = ['psd','ai','eps','sketch','fig','heic','heif','raw','cr2','nef','arw','dng','tif','tiff','svg','ico'];
   if (file.type === 'image' && !rawExts.includes(file.ext.toLowerCase())) {
@@ -6297,12 +6468,16 @@ async function handleApi(req, res, url, sid) {
     } catch (e) { return json(res, { error: e.message }, 500); }
   }
 
-  // ---- 3D 转换预览：STEP/IGES/3MF 经 solidcraft-cli 转网格（glTF，CLI 不支持时降级 STL），产物缓存于 PREVIEWS_DIR ----
+  // ---- 3D 转换预览：SLDPRT/SLDASM 经 SolidWorks COM 转 STEP；STEP/IGES/3MF 经 solidcraft-cli 转网格（glTF，CLI 不支持时降级 STL）----
   if (p === '/api/model3d/convert' && method === 'GET') {
     const f = state.files.find(x => x.id === q.get('id'));
     if (!f) return json(res, { error: 'not found' }, 404);
     if (state.settings.plugins.model3d === false) return json(res, { error: '3D 模型预览插件已停用' }, 400);
     try {
+      if (SW_EXTS.has((f.ext || '').toLowerCase())) {
+        const r = await convertEntrySld(f);
+        return json(res, { ok: true, id: f.id, format: r.format, cached: r.cached, url: `/api/model3d/model/${f.id}/${f.id}.step` });
+      }
       const r = await convertEntryModel3d(f);
       return json(res, {
         ok: true, id: f.id, format: r.format, cached: r.cached, url: '/api/model3d/model/' + f.id,
@@ -6310,14 +6485,15 @@ async function handleApi(req, res, url, sid) {
       });
     } catch (e) { return json(res, { error: e.message }, 500); }
   }
-  const m3m = p.match(/^\/api\/model3d\/model\/([\w-]+)$/);
+  const m3m = p.match(/^\/api\/model3d\/model\/([\w-]+)(?:\/[^/]+)?$/);
   if (m3m && method === 'GET') {
+    // 可选文件名后缀段（/api/model3d/model/:id/:fname）：仅为 3d-viewer（o3dv）按扩展名识别格式服务，忽略后缀
     const f = state.files.find(x => x.id === m3m[1]);
     if (!f) return json(res, { error: 'not found' }, 404);
-    for (const fmt of ['gltf', 'stl']) {
+    for (const [fmt, mime] of [['gltf', 'model/gltf+json'], ['stl', 'model/stl'], ['step', 'model/step']]) {
       const fp = path.join(PREVIEWS_DIR, f.id + '.' + fmt);
       if (fs.existsSync(fp) && fs.statSync(fp).size > 0) {
-        return serveFile(res, fp, fmt === 'gltf' ? 'model/gltf+json' : 'model/stl', req);
+        return serveFile(res, fp, mime, req);
       }
     }
     return json(res, { error: '尚未转换，请先调用 /api/model3d/convert' }, 404);

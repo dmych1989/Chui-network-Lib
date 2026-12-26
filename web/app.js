@@ -107,11 +107,13 @@ const TYPE_EXT = {
 const MODEL3D_EXTS = ['obj', 'stl', 'ply', '3ds', 'gltf', 'glb', 'fbx', 'dae'];
 // Web 端不自带解析器的 3D/参数化格式：走服务端 solidcraft 离线核转 STL/gltf
 const MODEL3D_CONV_EXTS = ['step', 'stp', 'iges', 'igs', '3mf', 'fcstd', '3dm'];
+// SolidWorks 模型：服务端经 SolidWorks COM 转 STEP（/api/model3d/convert），3d-viewer 前端解析
+const MODEL3D_SW_EXTS = ['sldprt', 'sldasm'];
 // 文件类型筛选按「文件格式」区分（原版口径）：弹层按大类分组列出具体格式（JPG/PNG/MP4/PDF…），不是图片/视频大类
 const TYPE_FORMATS = [
   ...Object.entries(TYPE_EXT).map(([k, exts]) => ({ label: TYPE_LABELS[k], exts })),
-  { label: '3D 模型', exts: [...MODEL3D_EXTS, ...MODEL3D_CONV_EXTS] },
-  { label: 'CAD / 工程', exts: ['dxf', 'dwg', 'max', 'skp', 'blend'] }
+  { label: '3D 模型', exts: [...MODEL3D_EXTS, ...MODEL3D_CONV_EXTS, ...MODEL3D_SW_EXTS] },
+  { label: 'CAD / 工程', exts: ['dxf', 'dwg', 'max', 'skp', 'blend', 'slddrw'] }
 ];
 // 文件格式筛选只显示本库实际存在的格式：按当前数据范围内（本机/局域网/网盘）未删除文件的扩展名过滤，
 // 本库没有的格式不显示、整组为空则整组不显示（库数据未加载时回退完整清单）
@@ -136,7 +138,7 @@ function visibleTypeFormats() {
 // 3D 查看器操作提示：手机端只支持手势（单指旋转 / 双指捏合缩放）
 const m3dTipText = () => (typeof isMobile === 'function' && isMobile()) ? '单指旋转 · 双指捏合缩放' : '拖动旋转 · 滚轮缩放';
 // 有真实缩略图的类型（服务端会出图：媒体 + PDF + CAD + .max 场景预览）：走 /api/thumb；其余展示大图标
-const THUMB_EXTS = ['pdf', 'dxf', 'dwg', 'max'];
+const THUMB_EXTS = ['pdf', 'dxf', 'dwg', 'max', 'sldprt', 'sldasm', 'slddrw'];
 // 浏览器解不动的格式 → 服务端转码预览（renderPreview 与悬停预取共用一份清单）
 const PV_CONV_IMG = ['tif', 'tiff', 'psd', 'heic', 'heif', 'raw', 'cr2', 'nef', 'arw', 'dng', 'ai', 'eps', 'sketch', 'fig'];
 const PV_CONV_AUD = ['wma', 'mid', 'midi', 'amr', 'ape', 'wv', 'aiff', 'aif', 'au', 'voc'];
@@ -2357,7 +2359,7 @@ function canPreview(f) {
   // 压缩包：archive-viewer 插件开启时双击进查看器（网页内浏览包内容）
   if (f.type === 'archive') return (state.settings.plugins || {}).archiveview !== false;
   if (['epub', 'pptx', 'ppt', 'xlsx', 'xls', 'csv', 'tsv', 'mhtml', 'mht', 'docx', 'doc', 'md', 'dxf', 'dwg', 'odt', 'fodt', 'ods', 'odp', 'rtf', 'wps', 'et'].includes(ext)) return true;
-  if (MODEL3D_EXTS.includes(ext) || MODEL3D_CONV_EXTS.includes(ext)) return true;
+  if (MODEL3D_EXTS.includes(ext) || MODEL3D_CONV_EXTS.includes(ext) || MODEL3D_SW_EXTS.includes(ext)) return true;
   // 纯文本类（txt/json/xml…）：文本编辑器分支只处理 5MB 以内，更大的 renderPreview 只有占位
   if (f.type === 'doc') return (f.size || 0) < 5 * 1048576;
   return false;
@@ -2687,6 +2689,22 @@ function renderPreview() {
     stage.classList.add('dark-stage');
     stage.innerHTML = `<div class="v-unsupported"><div class="big">📄</div>正在生成文档预览…</div>`;
     renderDocPages(stage, f, null);
+  } else if (MODEL3D_SW_EXTS.includes(ext)) {
+    // SolidWorks 模型：服务端经 SolidWorks COM 转 STEP（首次转换需启动 SolidWorks，约 1~2 分钟），
+    // 产物按源 mtime 缓存，再由 3d-viewer（occt-import-js）前端解析渲染
+    if (pl.model3d === false) return offMsg();
+    stage.classList.add('dark-stage');
+    stage.innerHTML = `<div class="pv-loading" id="pvLoad">正在转换 SolidWorks 模型…（首次转换需启动 SolidWorks，约 1~2 分钟）</div>`;
+    const sldAlive = () => currentList[pvIndex] && currentList[pvIndex].id === f.id;
+    fetch(`/api/model3d/convert?id=${f.id}`).then(r => r.json()).then(r => {
+      if (!sldAlive()) return;   // 预览已切走，丢弃过期结果
+      if (!r.ok) throw new Error(r.error || '转换失败');
+      stage.innerHTML = `<iframe id="m3dFrame" class="m3d-frame" allow="fullscreen" src="/3d-viewer/index.html#model=${r.url}"></iframe>`;
+    }).catch(e => {
+      if (!sldAlive()) return;
+      // 转换失败（版本过旧/空几何/超时等）：缩略图 + 错误说明兜底
+      stage.innerHTML = `<div class="v-unsupported"><div class="insp-page-wrap"><img class="insp-icon-big" src="/api/thumb/${f.id}" alt=""></div><div style="margin-top:2px">${esc(f.name)}</div><div style="margin-top:10px">${esc(e.message || '转换失败')}</div><div class="muted" style="margin-top:6px">可右键选择「系统打开」用 SolidWorks 查看</div></div>`;
+    });
   } else if (model3dExts.includes(ext) || model3dConvExts.includes(ext)) {
     if (pl.model3d === false) return offMsg();
     // 原版 3d-viewer 插件（Online 3D Viewer）iframe：WebGL 实体渲染 + 边线/环境反射；
