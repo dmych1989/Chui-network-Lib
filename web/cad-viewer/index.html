@@ -212,6 +212,8 @@
     }
     viewer.Subscribe('viewChanged', syncZoomPct);
     window.__viewer = viewer;   // 调试/自动化测试句柄
+    // 渲染提速：钳制像素比（高 DPI 屏像素量按 dpr² 膨胀是拖动掉帧主因），CSS 尺寸/鼠标映射不变
+    if (viewer.renderer) viewer.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.5));
     viewer.Subscribe('message', e => {
       const d = e.detail || {};
       if (d.level !== 'info') $('#status').textContent = d.message || '';

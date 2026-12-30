@@ -1850,7 +1850,8 @@ function warmCadPreviews() {
       for (const f of files) {
         try {
           if ((f.ext || '').toLowerCase() === 'dwg') {
-            await new Promise(r => ALS.run(ctx, () => { void ensureCadDxf(f).then(() => r(), () => r()); }));
+            const dxfP = await new Promise(r => ALS.run(ctx, () => { void ensureCadDxf(f).then(r, () => r(null)); }));
+            if (dxfP) await ensureDxfGzip(dxfP);
           }
           const svg = path.join(ctx.PREVIEWS_DIR, f.id + '.cad.svg');
           if (fs.existsSync(svg) && fs.statSync(svg).size > 0) continue;
@@ -2420,6 +2421,19 @@ async function ensureCadDxf(file) {
 // DXF 文本编码嗅探（查看器按编码解码文本实体）：MiniCAD 转出的 DXF 是 ANSI_936/GBK，
 // 原生 DXF R2007+ 多为 UTF-8、老文件按 $DWGCODEPAGE；样本严格 UTF-8 解码失败按 GBK 兜底
 const _cadEncCache = new Map();   // dxf 绝对路径 → 编码标签
+// DXF 的 gzip 传输缓存落盘（<dxf>.gz）：按需压缩一次写盘，之后直接流式秒传；
+// 源 mtime 更新后自动重压。内存不做缓存——几十 MB 级文本占内存，磁盘缓存零压力
+async function ensureDxfGzip(dxfPath) {
+  const gzPath = dxfPath + '.gz';
+  try {
+    const st = fs.statSync(dxfPath);
+    if (fs.existsSync(gzPath) && fs.statSync(gzPath).size > 0 && fs.statSync(gzPath).mtimeMs >= st.mtimeMs) return gzPath;
+    const gz = await new Promise((resolve, reject) =>
+      zlib.gzip(fs.readFileSync(dxfPath), { level: 3 }, (e, b) => e ? reject(e) : resolve(b)));
+    await fsp.writeFile(gzPath, gz);
+    return gzPath;
+  } catch { return null; }
+}
 function sniffDxfEncoding(dxfPath) {
   const hit = _cadEncCache.get(dxfPath);
   if (hit) return hit;
@@ -6077,14 +6091,19 @@ async function handleApi(req, res, url, sid) {
       });
       return res.end();
     }
-    // DXF 是纯文本（大图可达几十 MB）：支持 gzip 的客户端压缩传输（局域网端提速 5~10 倍）
+    // DXF 是纯文本（大图可达几十 MB）：gzip 压缩传输（局域网端提速 5~10 倍），压缩产物磁盘缓存
     if (/gzip/i.test(req.headers['accept-encoding'] || '')) {
-      res.writeHead(200, {
-        'Content-Type': 'application/dxf', 'Content-Encoding': 'gzip', 'Vary': 'Accept-Encoding',
-        'X-Dxf-Encoding': enc, 'Cache-Control': 'no-cache'
-      });
-      fs.createReadStream(dxfPath).pipe(zlib.createGzip()).pipe(res);
-      return;
+      const gzPath = await ensureDxfGzip(dxfPath);
+      if (gzPath) {
+        let glen = 0;
+        try { glen = fs.statSync(gzPath).size; } catch {}
+        res.writeHead(200, {
+          'Content-Type': 'application/dxf', 'Content-Encoding': 'gzip', 'Vary': 'Accept-Encoding',
+          'Content-Length': glen, 'X-Dxf-Encoding': enc, 'Cache-Control': 'no-cache'
+        });
+        fs.createReadStream(gzPath).pipe(res);
+        return;
+      }
     }
     return serveFile(res, dxfPath, 'application/dxf', req);
   }
