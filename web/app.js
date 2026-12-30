@@ -5298,8 +5298,7 @@ function openLibManage() {
             ${(r.libs.length > 1 && !isRO()) ? `
               <span class="lib-op lib-remove" data-lib-del="${esc(l.id)}" title="移除资源库">✕</span>
               <span class="lib-op lib-rename" data-lib-rename="${esc(l.id)}" title="重命名">✎</span>` : ''}
-            <img class="lib-avatar" src="img/library-folder.png">
-            <div class="lib-name">${esc(l.name)}</div>
+            <div class="lib-name lib-name-big">${esc(l.name)}</div>
             <div class="lib-meta">${l.count ?? 0} 个文件 · ${fmtSize(l.size || 0)}</div>
           </div>`).join('')}
         ${isRO() ? '' : `<div class="lib-card new-library" data-lib-new>

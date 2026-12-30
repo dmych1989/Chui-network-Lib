@@ -126,12 +126,16 @@ body.light .tb-icon.on { color: #262626; }
 body.light #tbView:hover, body.light #tbView:active, body.light #tbView.on { color: #262626; }
 
 #avatar {
-  width: 30px; height: 30px; border-radius: 50%;
   margin-left: auto;
-  background: #e8e6fb url('img/avatar.png') center/cover no-repeat;
-  position: relative; cursor: pointer;
-  display: flex; align-items: center; justify-content: center;
+  height: 28px; padding: 0 12px;
+  border: 1px solid rgba(255, 255, 255, .16); border-radius: 8px;
+  background: transparent; color: #ddd;
+  font-size: 12px; font-family: inherit; cursor: pointer;
+  display: inline-flex; align-items: center; justify-content: center;
 }
+#avatar:hover { background: rgba(255, 255, 255, .1); }
+body.light #avatar { color: #333; border-color: rgba(0, 0, 0, .18); }
+body.light #avatar:hover { background: rgba(0, 0, 0, .06); }
 
 .tbar-mid { flex: 1 1 auto; display: flex; align-items: center; min-width: 0; padding-right: 4px; }
 /* N5：顶栏「全部文件 ▾」标题+下拉钮（原版单标签页时也常驻） */
@@ -2239,6 +2243,11 @@ body.light .switch-slider { background: #00000033; }
 .lib-card:hover { background: var(--bg-hover); transform: translateY(-2px); }
 .lib-card.cur { border-color: var(--primary); background: var(--bg-hover); }
 .lib-avatar { width: 56px; height: 56px; border-radius: 50%; object-fit: cover; }
+/* 资料库卡片不用图标，名称即主体（用户要求图标换文字） */
+.lib-name-big {
+  font-size: 15px; font-weight: 600; max-width: 140px;
+  margin: 20px 0 2px; text-align: center;
+}
 .lib-name {
   font-size: 12px; font-weight: 500; max-width: 120px;
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
