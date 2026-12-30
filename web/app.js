@@ -2760,8 +2760,7 @@ function renderPreview() {
     // 任意放大不失真；DWG 由服务端经 MiniCAD 内核转 DXF 后喂给查看器。
     // 查看器加载失败（无 WebGL 等）时回退 ezdxf 矢量出图静态看图
     stage.classList.add('dark-stage');
-    // prev= 秒开底图参数：查看器先立即显示 ezdxf 矢量静态预览，交互内核就绪后无缝替换
-    const cadSrc = `/cad-viewer/index.html#url=${encodeURIComponent(`/api/cad/dxf/${f.id}`)}&name=${encodeURIComponent(f.name || '')}&prev=${encodeURIComponent(`/api/preview/${f.id}`)}`;
+    const cadSrc = `/cad-viewer/index.html#url=${encodeURIComponent(`/api/cad/dxf/${f.id}`)}&name=${encodeURIComponent(f.name || '')}`;
     stage.innerHTML = `<iframe id="cadFrame" class="cad-frame" allow="fullscreen" src="${cadSrc}"></iframe>`;
   } else if (f.type === 'archive') {
     // 压缩包查看插件：网页内浏览 zip/7z/rar/tar/gz… 目录与文件（服务端 7z 流式读取，不落盘解压）
