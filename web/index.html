@@ -7,7 +7,7 @@
 <!-- 直链分享（/库/文件夹/文件）时页面在深层路径下打开：base + 绝对资源路径保证 CSS/JS/图片始终从根加载 -->
 <base href="/">
 <title>Chui</title>
-<link rel="stylesheet" href="/style.css?v=20261225e">
+<link rel="stylesheet" href="/style.css?v=20261230a">
 <!-- 首屏并行化：与 app.js 下载/解析并行预取全库状态（app.js 启动时直接取用，不重复请求） -->
 <script>window.__statePrefetch = fetch('/api/state').then(r => (r.ok ? r.json() : null)).catch(() => null);</script>
 </head>
@@ -488,7 +488,7 @@
 <input type="file" id="dirPicker" webkitdirectory class="hidden">
 <input type="file" id="camPicker" accept="image/*" capture="environment" class="hidden">
 
-<script src="/app.js?v=20261226a"></script>
+<script src="/app.js?v=20261230a"></script>
 <script>
 /* 页面保护（静默生效，界面不显示任何声明） */
 (function(){

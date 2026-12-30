@@ -1835,7 +1835,8 @@ function runExt(cmd, args, timeoutMs) {
 setTimeout(() => { try { for (const n of Object.keys(EXT_TOOL_DEFS)) getExternalTool(n); saveConfig(); } catch {} }, 2000);
 
 // ---------- CAD 预览预热（DWG/DXF 矢量预览生成昂贵：MiniCAD 转换 + ezdxf 出图可达分钟级） ----------
-// 启动后后台把缺失的矢量预览（.cad.svg）补齐，浏览时直接命中缓存秒开；按各库 ALS 上下文执行
+// 启动后后台把缺失的矢量预览（.cad.svg）补齐，浏览时直接命中缓存秒开；按各库 ALS 上下文执行。
+// DWG 另预转持久 DXF 缓存（.cad.dxf）：浏览器交互查看器直接吃这份产物，打开原始图纸不用等转换
 function warmCadPreviews() {
   const ctxs = new Map();
   for (const [id, ctx] of libCtxById) ctxs.set(id, ctx);
@@ -1847,8 +1848,11 @@ function warmCadPreviews() {
     (async () => {
       let made = 0;
       for (const f of files) {
-        const svg = path.join(ctx.PREVIEWS_DIR, f.id + '.cad.svg');
         try {
+          if ((f.ext || '').toLowerCase() === 'dwg') {
+            await new Promise(r => ALS.run(ctx, () => { void ensureCadDxf(f).then(() => r(), () => r()); }));
+          }
+          const svg = path.join(ctx.PREVIEWS_DIR, f.id + '.cad.svg');
           if (fs.existsSync(svg) && fs.statSync(svg).size > 0) continue;
           await new Promise(r => ALS.run(ctx, () => { void makePreview(f).then(() => r(), () => r()); }));
           made++;
@@ -2396,12 +2400,69 @@ async function dwgToDxf(src, outDxf) {
     return false;
   }
 }
-// CAD 图纸出图源：dxf 直接用源文件；dwg 先离线转出临时 dxf（tmp 由调用方负责清理）
-async function cadRenderSource(file, src, tmpDxf) {
+// CAD 图纸数据源（浏览器交互查看器与静态出图共用）：dxf 直接用源文件；
+// dwg 经 MiniCAD 内核离线转 DXF 并【持久缓存】到 PREVIEWS_DIR/<id>.cad.dxf——
+// 查看器打开、缩略图、矢量预览共用一份转换产物，源文件更新（mtime）后自动重转
+async function ensureCadDxf(file) {
   const ext = (file.ext || '').toLowerCase();
-  if (ext === 'dxf') return { dxf: src, tmp: null };
-  if (ext === 'dwg') return (await dwgToDxf(src, tmpDxf)) ? { dxf: tmpDxf, tmp: tmpDxf } : null;
-  return null;
+  const src = absPathOf(file);
+  if (ext === 'dxf') return fs.existsSync(src) ? src : null;
+  if (ext !== 'dwg') return null;
+  const out = path.join(PREVIEWS_DIR, file.id + '.cad.dxf');
+  try {
+    const st = fs.statSync(src);
+    if (fs.existsSync(out) && fs.statSync(out).size > 0 && fs.statSync(out).mtimeMs >= st.mtimeMs) return out;
+  } catch { return null; }
+  try { fs.unlinkSync(out); } catch {}
+  return (await dwgToDxf(src, out)) ? out : null;
+}
+
+// DXF 文本编码嗅探（查看器按编码解码文本实体）：MiniCAD 转出的 DXF 是 ANSI_936/GBK，
+// 原生 DXF R2007+ 多为 UTF-8、老文件按 $DWGCODEPAGE；样本严格 UTF-8 解码失败按 GBK 兜底
+const _cadEncCache = new Map();   // dxf 绝对路径 → 编码标签
+function sniffDxfEncoding(dxfPath) {
+  const hit = _cadEncCache.get(dxfPath);
+  if (hit) return hit;
+  let enc = 'utf-8';
+  try {
+    const fd = fs.openSync(dxfPath, 'r');
+    const buf = Buffer.alloc(Math.min(1 << 20, fs.fstatSync(fd).size));
+    fs.readSync(fd, buf, 0, buf.length, 0);
+    fs.closeSync(fd);
+    const ascii = buf.toString('latin1');
+    // $DWGCODEPAGE 声明的代码页优先（ANSI_936/950/932/949/1252 → 对应 TextDecoder 标签）
+    const cp = /\$DWGCODEPAGE\s*\r?\n\s*3\s*\r?\n\s*(\S+)/.exec(ascii);
+    const codepages = {
+      ANSI_936: 'gbk', GBK: 'gbk', CP936: 'gbk', ANSI_950: 'big5', ANSI_932: 'shift_jis',
+      ANSI_949: 'euc-kr', ANSI_1252: 'windows-1252', ANSI_1251: 'windows-1251'
+    };
+    if (cp && codepages[cp[1]]) {
+      enc = codepages[cp[1]];
+    } else if ([...buf].some(b => b > 127)) {
+      // 有非 ASCII 字节：严格 UTF-8 解码（截掉尾部最多 3 字节避免劈开多字节字符），失败按 GBK
+      const cut = buf.slice(0, Math.max(0, buf.length - 3));
+      try { new (require('util').TextDecoder)('utf-8', { fatal: true }).decode(cut); }
+      catch { enc = 'gbk'; }
+    }
+  } catch {}
+  _cadEncCache.set(dxfPath, enc);
+  return enc;
+}
+
+// 浏览器 CAD 查看器文字渲染字体：用本机 Windows 中文字体（不把字体文件入库），
+// 首选黑体（中文全覆盖），次选拉丁/符号字体兜底 ²/³ 等上标（黑体缺这些字符）
+const CAD_FONT_CANDIDATES = [
+  ['C:\\Windows\\Fonts\\simhei.ttf', 'C:\\Windows\\Fonts\\simkai.ttf', 'C:\\Windows\\Fonts\\deng.ttf'],
+  ['C:\\Windows\\Fonts\\arial.ttf', 'C:\\Windows\\Fonts\\times.ttf', 'C:\\Windows\\Fonts\\segoeui.ttf']
+];
+const _cadFontPaths = [];
+function cadFontPath(slot) {
+  const i = Math.max(0, Math.min(CAD_FONT_CANDIDATES.length - 1, slot | 0));
+  if (_cadFontPaths[i] !== undefined) return _cadFontPaths[i];
+  _cadFontPaths[i] = CAD_FONT_CANDIDATES[i].find(p => {
+    try { return fs.existsSync(p) && fs.statSync(p).size > 262144; } catch { return false; }
+  }) || null;
+  return _cadFontPaths[i];
 }
 
 // 缩略图生成队列：限并发（sharp/ffmpeg/ImageMagick 大批量同时开工会把机器打死）。
@@ -2445,14 +2506,12 @@ async function makeThumbNow(file) {
   forceUnlink(thumbPath);
   const src = absPathOf(file);
   if (!fs.existsSync(src)) return false;
-  // CAD 图纸（DXF 直接出图；DWG 先经 MiniCAD 内核离线转 DXF）→ 400px webp + 矢量预览缓存
+  // CAD 图纸（DXF 直接出图；DWG 先经 MiniCAD 内核离线转 DXF 并持久缓存）→ 400px webp + 矢量预览缓存
   if (['dxf', 'dwg'].includes((file.ext || '').toLowerCase())) {
-    const tmpDxf = thumbPath + '.from.dxf';
-    const cad = await cadRenderSource(file, src, tmpDxf);
-    if (cad) {
+    const dxfPath = await ensureCadDxf(file);
+    if (dxfPath) {
       const tmp = thumbPath + '.ezdxf.svg';
-      const ok = await renderDxfSvg(cad.dxf, tmp);
-      if (cad.tmp) fsp.unlink(cad.tmp).catch(() => {});
+      const ok = await renderDxfSvg(dxfPath, tmp);
       if (ok) {
         // 同一份 SVG 产物存为矢量预览缓存（浏览器任意放大都清晰），缩略图再从它光栅化
         try {
@@ -2585,19 +2644,16 @@ const NEED_VID_CONV = ['ts', 'm2ts', 'mts', 'mpeg', 'mpg', 'rm', 'rmvb', 'vob', 
 async function makePreview(file, forceVideo) {
   const ext = (file.ext || '').toLowerCase();
   let out = null;
-  // CAD 图纸（DXF 直接出图；DWG 先经 MiniCAD 内核离线转 DXF）→ 矢量 SVG 预览
+  // CAD 图纸（DXF 直接出图；DWG 先经 MiniCAD 内核离线转 DXF 并持久缓存）→ 矢量 SVG 预览
   // 矢量输出任意放大都清晰（旧版 webp 光栅 4096px 放大即糊）；超大 SVG（文字烘轮廓可达几十 MB）回退 webp 防浏览器卡死
   if (ext === 'dxf' || ext === 'dwg') {
     const cadSvg = path.join(PREVIEWS_DIR, file.id + '.cad.svg');
     if (fs.existsSync(cadSvg) && fs.statSync(cadSvg).size > 0) return cadSvg;
     out = path.join(PREVIEWS_DIR, file.id + '.webp');
-    const src = absPathOf(file);
-    const tmpDxf = out + '.from.dxf';
-    const cad = await cadRenderSource(file, src, tmpDxf);
-    if (cad) {
+    const dxfPath = await ensureCadDxf(file);
+    if (dxfPath) {
       const tmp = out + '.ezdxf.svg';
-      const ok = await renderDxfSvg(cad.dxf, tmp);
-      if (cad.tmp) fsp.unlink(cad.tmp).catch(() => {});
+      const ok = await renderDxfSvg(dxfPath, tmp);
       if (ok) {
         try {
           if (fs.statSync(tmp).size <= 30 * 1048576) {
@@ -6001,6 +6057,35 @@ async function handleApi(req, res, url, sid) {
     }
     // 转不动就回原文件（浏览器再试一次或报错，不影响其它格式）
     return serveFile(res, absPathOf(f), MIME['.' + f.ext] || 'application/octet-stream', req);
+  }
+
+  // ---- 浏览器 CAD 交互查看器数据（内置 CAD 渲染内核直接打开原始图纸） ----
+  // GET 出 DXF 数据流（dxf 原文件 / dwg 走 MiniCAD 转换持久缓存）；HEAD 只回编码头（文本解码用）
+  const mCadDxf = p.match(/^\/api\/cad\/dxf\/([\w-]+)$/);
+  if (mCadDxf && (method === 'GET' || method === 'HEAD')) {
+    const f = state.files.find(x => x.id === mCadDxf[1]);
+    if (!f || !['dxf', 'dwg'].includes((f.ext || '').toLowerCase())) { res.writeHead(404); return res.end(); }
+    const dxfPath = await ensureCadDxf(f);
+    if (!dxfPath) { res.writeHead(500); return res.end('CAD convert failed'); }
+    if (method === 'HEAD') {
+      let size = 0;
+      try { size = fs.statSync(dxfPath).size; } catch {}
+      res.writeHead(200, {
+        'Content-Type': 'application/dxf', 'Content-Length': size,
+        'X-Dxf-Encoding': sniffDxfEncoding(dxfPath), 'Cache-Control': 'no-cache'
+      });
+      return res.end();
+    }
+    return serveFile(res, dxfPath, 'application/dxf', req);
+  }
+  // CAD 查看器文字渲染字体：本机 Windows 字体（不入库、不外发，仅局域网查看器拉取渲染字形）
+  // ?i=N 选字体槽：0=中文主字体（黑体），1=拉丁/符号兜底（²³ 等上标）
+  const mCadFont = p.match(/^\/api\/cad\/font$/);
+  if (mCadFont && method === 'GET') {
+    const slot = /[?&]i=(\d+)/.exec(req.url || '');
+    const fp = cadFontPath(slot ? +slot[1] : 0);
+    if (!fp) { res.writeHead(404); return res.end(); }
+    return serveFile(res, fp, 'font/ttf', req);
   }
 
   // ---- 插件管理 ----

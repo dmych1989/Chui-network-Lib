@@ -2756,19 +2756,12 @@ function renderPreview() {
   } else if ((f.type === 'doc' && pl.text === false)) {
     offMsg();
   } else if (ext === 'dxf' || ext === 'dwg') {
-    // CAD 图纸（DXF/DWG）：DWG 由服务端经 MiniCAD 内核离线转 DXF，再与 DXF 一样 ezdxf 出图后浏览器看图
+    // CAD 图纸（DXF/DWG）：内置 CAD 渲染内核（WebGL 矢量）直接打开原始图纸——无级缩放/平移/图层开关，
+    // 任意放大不失真；DWG 由服务端经 MiniCAD 内核转 DXF 后喂给查看器。
+    // 查看器加载失败（无 WebGL 等）时回退 ezdxf 矢量出图静态看图
     stage.classList.add('dark-stage');
-    // 出图未完成时先显示进度（转换+渲染大图首次可达 1 分钟），避免黑屏干等
-    stage.innerHTML = `<div class="pv-loading" id="pvLoad">正在生成图纸预览…（大图首次出图约需 1 分钟）</div><img id="pvMedia" class="checker" src="${prev}" alt="">`;
-    const pvImg = $('#pvMedia');
-    const pvLoadKill = () => { const l = $('#pvLoad'); if (l) l.remove(); };
-    if (pvImg.complete && pvImg.naturalWidth > 0) pvLoadKill();
-    else pvImg.addEventListener('load', pvLoadKill, { once: true });
-    pvImg.addEventListener('error', () => {
-      if (pvImg.dataset.fb) return;
-      pvImg.dataset.fb = 1;
-      stage.innerHTML = `<div class="v-unsupported"><div class="insp-page-wrap">${iconBig(f, 'insp-icon-big')}</div><div style="margin-top:2px">${ext.toUpperCase()} 文件</div><div style="margin-top:10px">图纸出图失败，右键选择「系统打开」查看</div></div>`;
-    });
+    const cadSrc = `/cad-viewer/index.html#url=${encodeURIComponent(`/api/cad/dxf/${f.id}`)}&name=${encodeURIComponent(f.name || '')}`;
+    stage.innerHTML = `<iframe id="cadFrame" class="cad-frame" allow="fullscreen" src="${cadSrc}"></iframe>`;
   } else if (f.type === 'archive') {
     // 压缩包查看插件：网页内浏览 zip/7z/rar/tar/gz… 目录与文件（服务端 7z 流式读取，不落盘解压）
     if (pl.archiveview === false) return offMsg();
@@ -2784,6 +2777,33 @@ function renderPreview() {
     if (b) b.onclick = () => openFileExternal(f);
   }
 }
+
+/* ---- CAD 交互查看器 iframe 通道：Esc 关闭预览 / 内核加载失败回退 ezdxf 静态出图 ---- */
+function pvCadStaticPreview() {
+  const f = currentList[pvIndex], stage = $('#pvStage');
+  if (!f || !stage) return;
+  const prev = `/api/preview/${f.id}`;
+  // 出图未完成时先显示进度（转换+渲染大图首次可达 1 分钟），避免黑屏干等
+  stage.innerHTML = `<div class="pv-loading" id="pvLoad">正在生成图纸预览…（大图首次出图约需 1 分钟）</div><img id="pvMedia" class="checker" src="${prev}" alt="">`;
+  const pvImg = $('#pvMedia');
+  const pvLoadKill = () => { const l = $('#pvLoad'); if (l) l.remove(); };
+  if (pvImg.complete && pvImg.naturalWidth > 0) pvLoadKill();
+  else pvImg.addEventListener('load', pvLoadKill, { once: true });
+  pvImg.addEventListener('error', () => {
+    if (pvImg.dataset.fb) return;
+    pvImg.dataset.fb = 1;
+    stage.innerHTML = `<div class="v-unsupported"><div class="insp-page-wrap">${iconBig(f, 'insp-icon-big')}</div><div style="margin-top:2px">${esc((f.ext || '').toUpperCase())} 文件</div><div style="margin-top:10px">图纸出图失败，右键选择「系统打开」查看</div></div>`;
+  });
+  pvSetupImg();
+}
+window.addEventListener('message', e => {
+  const d = e && e.data;
+  if (!d || (d.__cad !== 'fallback' && d.__cad !== 'close')) return;
+  const frame = $('#cadFrame');
+  if (!frame || e.source !== frame.contentWindow) return;   // 只认当前预览查看器发来的消息
+  if (d.__cad === 'close') return closePreview();
+  pvCadStaticPreview();
+});
 
 /* ---- 压缩包查看（archive-viewer 插件）：网页内浏览压缩包目录树/文件列表/子文件预览下载 ---- */
 // 服务端 7z 流式读取（/api/archive/list|entry）：查看/预览/下载全程不解压到任何磁盘；

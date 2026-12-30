@@ -1,0 +1,259 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>Chathui CAD 图纸查看器</title>
+<style>
+  html, body { margin: 0; padding: 0; height: 100%; background: #000; color: #ddd;
+    font: 13px/1.5 "Segoe UI", "Microsoft YaHei", sans-serif; overflow: hidden; }
+  #app { display: flex; flex-direction: column; height: 100%; }
+  /* ---- 顶部工具条 ---- */
+  #bar { display: flex; align-items: center; gap: 6px; padding: 6px 10px;
+    background: rgba(18, 18, 20, .95); border-bottom: 1px solid rgba(255, 255, 255, .08);
+    flex: 0 0 auto; white-space: nowrap; overflow: hidden; }
+  #bar .name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; max-width: 40vw;
+    color: #eee; }
+  #bar .spacer { flex: 1; }
+  #bar .zoomPct { min-width: 52px; text-align: right; color: #9aa; font-variant-numeric: tabular-nums; }
+  #bar button { padding: 4px 12px; border-radius: 6px; border: 1px solid rgba(255, 255, 255, .18);
+    background: rgba(255, 255, 255, .08); color: #ddd; cursor: pointer; font-size: 12px; }
+  #bar button:hover { background: rgba(255, 255, 255, .18); }
+  #bar button.on { background: #2563eb; border-color: #2563eb; color: #fff; }
+  /* ---- 画布区 ---- */
+  #wrap { position: relative; flex: 1 1 auto; min-height: 0; background: #000; }
+  #cad { position: absolute; inset: 0; }
+  #cad canvas { display: block; }
+  /* ---- 图层面板 ---- */
+  #layers { position: absolute; top: 10px; right: 10px; width: 230px; max-height: calc(100% - 20px);
+    overflow: auto; background: rgba(22, 22, 26, .94); border: 1px solid rgba(255, 255, 255, .12);
+    border-radius: 10px; padding: 8px 0; display: none; z-index: 5; }
+  #layers .lhead { display: flex; align-items: center; justify-content: space-between;
+    padding: 2px 12px 8px; border-bottom: 1px solid rgba(255, 255, 255, .1); }
+  #layers .lhead b { font-size: 12px; color: #eee; }
+  #layers .lhead a { color: #6ea8ff; cursor: pointer; font-size: 12px; margin-left: 10px; }
+  #layers label { display: flex; align-items: center; gap: 8px; padding: 5px 12px; cursor: pointer; }
+  #layers label:hover { background: rgba(255, 255, 255, .07); }
+  #layers .chip { width: 12px; height: 12px; border-radius: 3px; flex: 0 0 auto;
+    border: 1px solid rgba(255, 255, 255, .35); }
+  #layers .lname { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  /* ---- 状态/进度浮层 ---- */
+  #overlay { position: absolute; inset: 0; display: flex; flex-direction: column; gap: 12px;
+    align-items: center; justify-content: center; background: rgba(0, 0, 0, .55); z-index: 9; }
+  #overlay .spin { width: 34px; height: 34px; border-radius: 50%;
+    border: 3px solid rgba(255, 255, 255, .18); border-top-color: #6ea8ff;
+    animation: cvSpin 1s linear infinite; }
+  @keyframes cvSpin { to { transform: rotate(360deg); } }
+  #overlay .msg { color: #ccc; font-size: 13px; }
+  #overlay .err { color: #ff9b9b; max-width: 70%; text-align: center; word-break: break-all; }
+  #overlay button { padding: 6px 18px; border-radius: 8px; border: 1px solid rgba(255, 255, 255, .25);
+    background: rgba(255, 255, 255, .1); color: #eee; cursor: pointer; }
+  /* ---- 底部状态栏 ---- */
+  #status { flex: 0 0 auto; padding: 3px 10px; font-size: 11px; color: #889;
+    background: rgba(18, 18, 20, .9); border-top: 1px solid rgba(255, 255, 255, .07);
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  @media (max-width: 640px) {
+    #bar { gap: 4px; padding: 5px 6px; overflow-x: auto; }
+    #bar button { padding: 6px 10px; font-size: 13px; }
+    #bar .name { max-width: 30vw; }
+    #layers { width: 200px; }
+  }
+</style>
+</head>
+<body>
+<div id="app">
+  <div id="bar">
+    <span class="name" id="fName">图纸</span>
+    <span class="zoomPct" id="zoomPct">100%</span>
+    <button id="btnFit" title="适应窗口（显示整张图纸）">适应窗口</button>
+    <button id="btnIn" title="放大">➕</button>
+    <button id="btnOut" title="缩小">➖</button>
+    <button id="btnLayers" title="显示/隐藏图层列表">图层</button>
+    <span class="spacer"></span>
+    <button id="btnFs" title="全屏">⛶ 全屏</button>
+  </div>
+  <div id="wrap">
+    <div id="cad"></div>
+    <div id="layers">
+      <div class="lhead"><b>图层</b><span><a id="lyAll">全开</a><a id="lyNone">全关</a></span></div>
+      <div id="lyList"></div>
+    </div>
+    <div id="overlay"><div class="spin"></div><div class="msg" id="ovMsg">正在准备图纸…</div></div>
+  </div>
+  <div id="status">Chathui CAD 查看器 · 拖动平移 · 滚轮/双指缩放 · 任意放大不失真</div>
+</div>
+<script src="/cad-viewer/dxf-viewer.js"></script>
+<script>
+'use strict';
+(function () {
+  const q = new URLSearchParams(location.hash.replace(/^#/, ''));
+  const dxfUrl = q.get('url') || '';
+  const fileName = q.get('name') || '图纸';
+  const $ = s => document.querySelector(s);
+  $('#fName').textContent = fileName;
+  $('#fName').title = fileName;
+
+  const overlay = $('#overlay'), ovMsg = $('#ovMsg');
+  const ovSpinning = on => { const s = overlay.querySelector('.spin'); if (s) s.style.display = on ? '' : 'none'; };
+  const ovShow = () => { overlay.style.display = 'flex'; };
+  const ovHide = () => { overlay.style.display = 'none'; };
+  function ovError(text) {
+    ovShow(); ovSpinning(false);
+    ovMsg.innerHTML = '<div class="err"></div>';
+    ovMsg.querySelector('.err').textContent = text;
+    if (!overlay.querySelector('button')) {
+      const b = document.createElement('button');
+      b.textContent = '切换静态预览';
+      b.onclick = () => parent.postMessage({ __cad: 'fallback' }, '*');
+      ovMsg.appendChild(b);
+    }
+  }
+
+  if (!dxfUrl) { ovError('缺少图纸地址'); return; }
+  if (typeof DxfViewer === 'undefined') { ovError('CAD 渲染内核加载失败'); return; }
+
+  // 编码嗅探：服务端在 X-Dxf-Encoding 响应头给出（MiniCAD 转出的 DXF 为 GBK，原生 DXF 按内容判定）
+  let enc = q.get('enc') || '';
+  function pickFont() { return ['/api/cad/font?i=0', '/api/cad/font?i=1']; }
+
+  let viewer = null, fitWidth = 0;
+
+  function fitView() {
+    if (!viewer) return;
+    const b = viewer.GetBounds();
+    if (!b) return;
+    const o = viewer.GetOrigin();
+    viewer.FitView(b.minX - o.x, b.maxX - o.x, b.minY - o.y, b.maxY - o.y);
+  }
+  function zoomBy(k) {
+    if (!viewer) return;
+    const cam = viewer.GetCamera();
+    const w = (cam.right - cam.left) / cam.zoom * k;
+    viewer.SetView({ x: cam.position.x, y: cam.position.y }, w);
+  }
+  function syncZoomPct() {
+    if (!viewer || !fitWidth) return;
+    const cam = viewer.GetCamera();
+    const w = (cam.right - cam.left) / cam.zoom;
+    $('#zoomPct').textContent = Math.round(fitWidth / w * 100) + '%';
+  }
+
+  // 图层面板
+  function buildLayers() {
+    const list = $('#lyList');
+    list.innerHTML = '';
+    const rows = [];
+    for (const ly of viewer.GetLayers(true)) {
+      const lab = document.createElement('label');
+      const cb = document.createElement('input');
+      cb.type = 'checkbox'; cb.checked = ly.visible; cb.dataset.name = ly.name;
+      const chip = document.createElement('span');
+      chip.className = 'chip';
+      chip.style.background = '#' + (ly.color & 0xffffff).toString(16).padStart(6, '0');
+      const nm = document.createElement('span');
+      nm.className = 'lname'; nm.textContent = ly.displayName || ly.name; nm.title = ly.name;
+      lab.appendChild(cb); lab.appendChild(chip); lab.appendChild(nm);
+      list.appendChild(lab);
+      rows.push(cb);
+      cb.onchange = () => viewer.ShowLayer(ly.name, cb.checked);
+    }
+    $('#lyAll').onclick = () => { rows.forEach(cb => { if (!cb.checked) { cb.checked = true; cb.onchange(); } }); };
+    $('#lyNone').onclick = () => { rows.forEach(cb => { if (cb.checked) { cb.checked = false; cb.onchange(); } }); };
+  }
+
+  $('#btnFit').onclick = fitView;
+  $('#btnIn').onclick = () => zoomBy(0.8);
+  $('#btnOut').onclick = () => zoomBy(1.25);
+  $('#btnLayers').onclick = () => {
+    const p = $('#layers');
+    const show = p.style.display !== 'block';
+    p.style.display = show ? 'block' : 'none';
+    $('#btnLayers').classList.toggle('on', show);
+  };
+  $('#btnFs').onclick = () => {
+    const el = $('#wrap');
+    if (document.fullscreenElement) document.exitFullscreen();
+    else if (el.requestFullscreen) el.requestFullscreen().catch(() => {});
+  };
+  // Esc 交给宿主关闭预览（iframe 内按键不会冒泡到外层页面）
+  document.addEventListener('keydown', e => {
+    if (e.key === 'Escape') {
+      if (document.fullscreenElement) { document.exitFullscreen(); return; }
+      parent.postMessage({ __cad: 'close' }, '*');
+    }
+  });
+
+  const phases = {
+    font: '正在加载字体…',
+    parse: '正在解析图纸…',
+    prepare: '正在生成显示数据…'
+  };
+
+  async function start() {
+    // 编码：优先取服务端嗅探结果
+    if (!enc) {
+      try {
+        const r = await fetch(dxfUrl, { method: 'HEAD' });
+        enc = (r.headers.get('X-Dxf-Encoding') || '').toLowerCase();
+      } catch {}
+    }
+    if (!enc) enc = 'utf-8';
+    try {
+      viewer = new DxfViewer($('#cad'), {
+        antialias: true,
+        blackWhiteInversion: true,
+        colorCorrection: false,
+        autoResize: true,
+        preserveDrawingBuffer: true,
+        fileEncoding: enc
+      });
+    } catch (e) {
+      ovError('无法创建 WebGL 画布：' + (e && e.message || e));
+      return;
+    }
+    viewer.Subscribe('viewChanged', syncZoomPct);
+    window.__viewer = viewer;   // 调试/自动化测试句柄
+    viewer.Subscribe('message', e => {
+      const d = e.detail || {};
+      if (d.level !== 'info') $('#status').textContent = d.message || '';
+    });
+    viewer.Subscribe('loaded', () => {
+      ovHide();
+      buildLayers();
+      let info = fileName;
+      try {
+        const n = [...viewer.GetLayers(true)].length;
+        info += ' · ' + n + ' 个图层';
+      } catch {}
+      $('#status').textContent = info + ' · 拖动平移 · 滚轮/双指缩放 · 任意放大不失真';
+      document.title = fileName + ' - Chathui CAD';
+    });
+    ovShow(); ovSpinning(true); ovMsg.textContent = '正在读取图纸…';
+    try {
+      await viewer.Load({
+        url: dxfUrl,
+        fonts: pickFont(),
+        workerFactory: () => new Worker('/cad-viewer/dxf-viewer.worker.js'),
+        progressCbk: (phase, processedSize, totalSize) => {
+          if (phase === 'fetch' && totalSize > 0) {
+            ovMsg.textContent = '正在读取图纸… ' + Math.min(100, Math.round(processedSize / totalSize * 100)) + '%';
+          } else {
+            ovMsg.textContent = phases[phase] || '正在读取图纸…';
+          }
+        }
+      });
+      // Load 返回时自动适应窗口已完成（loaded 事件早于 FitView，缩放基准须在此采）
+      if (viewer.GetBounds()) {
+        const cam = viewer.GetCamera();
+        fitWidth = (cam.right - cam.left) / cam.zoom;
+        syncZoomPct();
+      }
+    } catch (e) {
+      ovError('图纸加载失败：' + (e && e.message || e));
+    }
+  }
+  start();
+})();
+</script>
+</body>
+</html>
