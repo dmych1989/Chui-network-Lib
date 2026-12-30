@@ -1,47 +1,36 @@
 <svg width="1024" height="1024" viewBox="0 0 1024 1024" fill="none" xmlns="http://www.w3.org/2000/svg">
-  <!-- 底：深蓝紫渐变圆角方块 -->
+  <!-- 资料库图标：圆底（配合 CSS 圆形裁剪）+ 文件夹 + 素材卡片，与应用图标同一家族 -->
   <defs>
-    <linearGradient id="bg" x1="120" y1="80" x2="904" y2="944" gradientUnits="userSpaceOnUse">
+    <linearGradient id="bg" x1="140" y1="90" x2="880" y2="930" gradientUnits="userSpaceOnUse">
       <stop offset="0" stop-color="#6D4AFF"/>
       <stop offset="0.55" stop-color="#4438E8"/>
       <stop offset="1" stop-color="#2456E6"/>
     </linearGradient>
-    <linearGradient id="sheen" x1="512" y1="60" x2="512" y2="560" gradientUnits="userSpaceOnUse">
-      <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.20"/>
-      <stop offset="1" stop-color="#FFFFFF" stop-opacity="0"/>
-    </linearGradient>
-    <linearGradient id="arc" x1="190" y1="210" x2="850" y2="830" gradientUnits="userSpaceOnUse">
-      <stop offset="0" stop-color="#4FE3D2"/>
-      <stop offset="1" stop-color="#5AA9FF"/>
-    </linearGradient>
-    <linearGradient id="card" x1="330" y1="300" x2="700" y2="660" gradientUnits="userSpaceOnUse">
+    <linearGradient id="folder" x1="260" y1="330" x2="760" y2="720" gradientUnits="userSpaceOnUse">
       <stop offset="0" stop-color="#FFFFFF"/>
-      <stop offset="1" stop-color="#EAF2FF"/>
+      <stop offset="1" stop-color="#D9E6FF"/>
     </linearGradient>
-    <linearGradient id="mount" x1="380" y1="420" x2="640" y2="620" gradientUnits="userSpaceOnUse">
+    <linearGradient id="mount" x1="380" y1="380" x2="620" y2="520" gradientUnits="userSpaceOnUse">
       <stop offset="0" stop-color="#3D7BFF"/>
       <stop offset="1" stop-color="#22C8C0"/>
     </linearGradient>
     <clipPath id="cardclip">
-      <rect x="330" y="308" width="368" height="316" rx="46"/>
+      <rect x="330" y="300" width="364" height="230" rx="30"/>
     </clipPath>
   </defs>
 
-  <rect x="24" y="24" width="976" height="976" rx="228" fill="url(#bg)"/>
-  <rect x="24" y="24" width="976" height="976" rx="228" fill="url(#sheen)"/>
+  <circle cx="512" cy="512" r="496" fill="url(#bg)"/>
+  <circle cx="512" cy="512" r="496" fill="#FFFFFF" opacity="0.06"/>
 
-  <!-- C 形环绕弧（Chui 首字母）：右侧开口，圆头线帽，两端网络节点 -->
-  <path d="M 757 320 A 300 300 0 1 0 757 704" stroke="url(#arc)" stroke-width="72" stroke-linecap="round" fill="none"/>
-  <circle cx="757" cy="320" r="52" fill="#4FE3D2"/>
-  <circle cx="757" cy="704" r="52" fill="#5AA9FF"/>
-
-  <!-- 第二张卡（层叠感）：藏在主卡下层，仅露右下角 -->
-  <rect x="580" y="536" width="192" height="158" rx="38" fill="#8FC4FF" opacity="0.55"/>
-
-  <!-- 图片卡片（素材意象）：白卡 + 山与日 -->
-  <rect x="330" y="308" width="368" height="316" rx="46" fill="url(#card)"/>
+  <!-- 露出的素材卡片（图片意象） -->
+  <rect x="330" y="300" width="364" height="230" rx="30" fill="#FFFFFF"/>
   <g clip-path="url(#cardclip)">
-    <circle cx="622" cy="392" r="34" fill="#FFC94D"/>
-    <path d="M330 590 L452 452 L540 546 L596 486 L698 600 L698 624 L330 624 Z" fill="url(#mount)"/>
+    <circle cx="622" cy="368" r="26" fill="#FFC94D"/>
+    <path d="M330 510 L432 396 L510 482 L560 428 L694 522 L694 530 L330 530 Z" fill="url(#mount)"/>
   </g>
+
+  <!-- 文件夹（前页）盖住卡片下缘 -->
+  <path d="M236 470 a38 38 0 0 1 38 -38 h130 l52 56 h262 a38 38 0 0 1 38 38 v168 a38 38 0 0 1 -38 38 h-444 a38 38 0 0 1 -38 -38 z" fill="url(#folder)"/>
+  <!-- 文件夹厚度暗示 -->
+  <path d="M236 520 h522" stroke="#B9CDF5" stroke-width="10" stroke-linecap="round" opacity="0.55"/>
 </svg>
