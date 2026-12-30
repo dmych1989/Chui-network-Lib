@@ -6067,14 +6067,24 @@ async function handleApi(req, res, url, sid) {
     if (!f || !['dxf', 'dwg'].includes((f.ext || '').toLowerCase())) { res.writeHead(404); return res.end(); }
     const dxfPath = await ensureCadDxf(f);
     if (!dxfPath) { res.writeHead(500); return res.end('CAD convert failed'); }
+    const enc = sniffDxfEncoding(dxfPath);
     if (method === 'HEAD') {
       let size = 0;
       try { size = fs.statSync(dxfPath).size; } catch {}
       res.writeHead(200, {
         'Content-Type': 'application/dxf', 'Content-Length': size,
-        'X-Dxf-Encoding': sniffDxfEncoding(dxfPath), 'Cache-Control': 'no-cache'
+        'X-Dxf-Encoding': enc, 'Cache-Control': 'no-cache'
       });
       return res.end();
+    }
+    // DXF 是纯文本（大图可达几十 MB）：支持 gzip 的客户端压缩传输（局域网端提速 5~10 倍）
+    if (/gzip/i.test(req.headers['accept-encoding'] || '')) {
+      res.writeHead(200, {
+        'Content-Type': 'application/dxf', 'Content-Encoding': 'gzip', 'Vary': 'Accept-Encoding',
+        'X-Dxf-Encoding': enc, 'Cache-Control': 'no-cache'
+      });
+      fs.createReadStream(dxfPath).pipe(zlib.createGzip()).pipe(res);
+      return;
     }
     return serveFile(res, dxfPath, 'application/dxf', req);
   }

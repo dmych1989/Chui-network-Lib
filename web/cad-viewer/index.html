@@ -20,6 +20,17 @@
     background: rgba(255, 255, 255, .08); color: #ddd; cursor: pointer; font-size: 12px; }
   #bar button:hover { background: rgba(255, 255, 255, .18); }
   #bar button.on { background: #2563eb; border-color: #2563eb; color: #fff; }
+  /* ---- 秒开底图（静态矢量预览先出，交互内核就绪后无缝替换） ---- */
+  #quick { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain;
+    background: #000; z-index: 1; }
+  #topProg { position: absolute; top: 0; left: 0; right: 0; height: 2px; z-index: 10;
+    background: rgba(255, 255, 255, .12); overflow: hidden; display: none; }
+  #topProg i { display: block; height: 100%; width: 30%; background: #6ea8ff;
+    animation: cvBar 1.2s ease-in-out infinite; }
+  @keyframes cvBar { 0% { margin-left: -30%; } 100% { margin-left: 100%; } }
+  #quickTip { position: absolute; top: 10px; left: 50%; transform: translateX(-50%); z-index: 10;
+    padding: 4px 14px; border-radius: 999px; font-size: 12px; color: #bcd;
+    background: rgba(18, 18, 22, .85); border: 1px solid rgba(255, 255, 255, .12); display: none; }
   /* ---- 画布区 ---- */
   #wrap { position: relative; flex: 1 1 auto; min-height: 0; background: #000; }
   #cad { position: absolute; inset: 0; }
@@ -73,7 +84,10 @@
     <button id="btnFs" title="全屏">⛶ 全屏</button>
   </div>
   <div id="wrap">
-    <div id="cad"></div>
+    <div id="cad" style="visibility:hidden"></div>
+    <img id="quick" style="display:none" alt="">
+    <div id="topProg"><i></i></div>
+    <div id="quickTip">正在加载交互内核…</div>
     <div id="layers">
       <div class="lhead"><b>图层</b><span><a id="lyAll">全开</a><a id="lyNone">全关</a></span></div>
       <div id="lyList"></div>
@@ -94,6 +108,26 @@
   $('#fName').title = fileName;
 
   const overlay = $('#overlay'), ovMsg = $('#ovMsg');
+  const quickUrl = q.get('prev') || '';
+  const quick = $('#quick'), topProg = $('#topProg'), quickTip = $('#quickTip');
+  // 秒开：有静态预览底图就先出图（矢量 SVG 立即清晰可见），全屏加载遮罩让位给顶部细进度条
+  let hasQuick = false;
+  if (quickUrl) {
+    quick.src = quickUrl;
+    quick.onerror = () => { hasQuick = false; quick.style.display = 'none'; ovShow(); };
+    quick.onload = () => {
+      hasQuick = true;
+      quick.style.display = '';
+      topProg.style.display = ''; quickTip.style.display = '';
+      ovHide();
+    };
+    topProg.style.display = ''; quickTip.style.display = '';
+    overlay.style.display = 'none';   // 直接改样式，不用 ovHide（其定义在下方，初始化期不可提前调用）
+  }
+  const setProg = txt => {
+    if (hasQuick) quickTip.textContent = txt;
+    else { ovShow(); ovSpinning(true); ovMsg.textContent = txt; }
+  };
   const ovSpinning = on => { const s = overlay.querySelector('.spin'); if (s) s.style.display = on ? '' : 'none'; };
   const ovShow = () => { overlay.style.display = 'flex'; };
   const ovHide = () => { overlay.style.display = 'none'; };
@@ -204,7 +238,6 @@
         blackWhiteInversion: true,
         colorCorrection: false,
         autoResize: true,
-        preserveDrawingBuffer: true,
         fileEncoding: enc
       });
     } catch (e) {
@@ -219,6 +252,10 @@
     });
     viewer.Subscribe('loaded', () => {
       ovHide();
+      // 交互内核就绪：撤掉秒开底图，画布上场
+      quick.style.display = 'none';
+      topProg.style.display = 'none'; quickTip.style.display = 'none';
+      $('#cad').style.visibility = 'visible';
       buildLayers();
       let info = fileName;
       try {
@@ -228,7 +265,7 @@
       $('#status').textContent = info + ' · 拖动平移 · 滚轮/双指缩放 · 任意放大不失真';
       document.title = fileName + ' - Chathui CAD';
     });
-    ovShow(); ovSpinning(true); ovMsg.textContent = '正在读取图纸…';
+    setProg('正在准备图纸数据…（DWG 首次打开需转换，大图约需数十秒）');
     try {
       await viewer.Load({
         url: dxfUrl,
@@ -236,9 +273,9 @@
         workerFactory: () => new Worker('/cad-viewer/dxf-viewer.worker.js'),
         progressCbk: (phase, processedSize, totalSize) => {
           if (phase === 'fetch' && totalSize > 0) {
-            ovMsg.textContent = '正在读取图纸… ' + Math.min(100, Math.round(processedSize / totalSize * 100)) + '%';
+            setProg('正在读取图纸… ' + Math.min(100, Math.round(processedSize / totalSize * 100)) + '%');
           } else {
-            ovMsg.textContent = phases[phase] || '正在读取图纸…';
+            setProg(phases[phase] || '正在读取图纸…');
           }
         }
       });
@@ -249,7 +286,13 @@
         syncZoomPct();
       }
     } catch (e) {
-      ovError('图纸加载失败：' + (e && e.message || e));
+      // 有秒开底图就保留图面上场，只提示交互内核失败；否则整屏报错（可切静态预览）
+      if (hasQuick) {
+        topProg.style.display = 'none';
+        quickTip.textContent = '交互内核加载失败，当前为静态预览';
+      } else {
+        ovError('图纸加载失败：' + (e && e.message || e));
+      }
     }
   }
   start();
