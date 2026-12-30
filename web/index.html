@@ -7,6 +7,9 @@
 <!-- 直链分享（/库/文件夹/文件）时页面在深层路径下打开：base + 绝对资源路径保证 CSS/JS/图片始终从根加载 -->
 <base href="/">
 <title>Chui</title>
+<link rel="icon" type="image/svg+xml" href="/img/logo.svg">
+<link rel="icon" type="image/x-icon" href="/favicon.ico">
+<link rel="apple-touch-icon" href="/img/icon-512.png">
 <link rel="stylesheet" href="/style.css?v=20261230a">
 <!-- 首屏并行化：与 app.js 下载/解析并行预取全库状态（app.js 启动时直接取用，不重复请求） -->
 <script>window.__statePrefetch = fetch('/api/state').then(r => (r.ok ? r.json() : null)).catch(() => null);</script>

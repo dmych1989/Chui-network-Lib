@@ -1,13 +1,47 @@
 <svg width="1024" height="1024" viewBox="0 0 1024 1024" fill="none" xmlns="http://www.w3.org/2000/svg">
-<g clip-path="url(#clip0_970_49988)">
-<path d="M293.233 117.266L620.764 188.001C770.129 220.272 876.567 353.052 875.644 506.174V508.763C874.444 714.036 685.015 866.326 484.601 823.052C336.713 791.059 230.737 660.591 229.721 509.133L227.229 170.988C227.044 136.128 259.077 109.961 293.233 117.266Z" fill="#F86DB8"/>
-<path d="M581.808 259.107H335.329H315.296H152.916C131.683 259.107 114.421 276.398 114.421 297.665V564.52C114.051 570.807 113.774 577.188 113.774 583.568C113.774 589.948 114.051 596.328 114.421 602.616V603.078C124.483 773.121 265.354 908.028 437.705 908.028H581.808C760.713 908.028 905.739 762.765 905.739 583.568C905.646 404.37 760.621 259.107 581.808 259.107Z" fill="#4C2DEB"/>
-<path d="M585.5 812.789C708.575 812.789 808.347 712.854 808.347 589.578C808.347 466.302 708.575 366.367 585.5 366.367C462.426 366.367 362.654 466.302 362.654 589.578C362.654 712.854 462.426 812.789 585.5 812.789Z" fill="white"/>
-<path d="M595.932 541.496C595.286 544.918 594.362 548.246 593.255 551.483C581.161 587.082 544.328 608.996 506.479 601.506C465.215 593.369 438.351 553.24 446.475 511.908C454.599 470.576 494.663 443.668 535.927 451.805C577.192 460.035 604.055 500.165 595.932 541.496Z" fill="#4C2DEB"/>
-</g>
-<defs>
-<clipPath id="clip0_970_49988">
-<rect width="791.872" height="791.872" fill="white" transform="translate(115.064 116.064)"/>
-</clipPath>
-</defs>
+  <!-- 底：深蓝紫渐变圆角方块 -->
+  <defs>
+    <linearGradient id="bg" x1="120" y1="80" x2="904" y2="944" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#6D4AFF"/>
+      <stop offset="0.55" stop-color="#4438E8"/>
+      <stop offset="1" stop-color="#2456E6"/>
+    </linearGradient>
+    <linearGradient id="sheen" x1="512" y1="60" x2="512" y2="560" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.20"/>
+      <stop offset="1" stop-color="#FFFFFF" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="arc" x1="190" y1="210" x2="850" y2="830" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#4FE3D2"/>
+      <stop offset="1" stop-color="#5AA9FF"/>
+    </linearGradient>
+    <linearGradient id="card" x1="330" y1="300" x2="700" y2="660" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#FFFFFF"/>
+      <stop offset="1" stop-color="#EAF2FF"/>
+    </linearGradient>
+    <linearGradient id="mount" x1="380" y1="420" x2="640" y2="620" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#3D7BFF"/>
+      <stop offset="1" stop-color="#22C8C0"/>
+    </linearGradient>
+    <clipPath id="cardclip">
+      <rect x="330" y="308" width="368" height="316" rx="46"/>
+    </clipPath>
+  </defs>
+
+  <rect x="24" y="24" width="976" height="976" rx="228" fill="url(#bg)"/>
+  <rect x="24" y="24" width="976" height="976" rx="228" fill="url(#sheen)"/>
+
+  <!-- C 形环绕弧（Chui 首字母）：右侧开口，圆头线帽，两端网络节点 -->
+  <path d="M 757 320 A 300 300 0 1 0 757 704" stroke="url(#arc)" stroke-width="72" stroke-linecap="round" fill="none"/>
+  <circle cx="757" cy="320" r="52" fill="#4FE3D2"/>
+  <circle cx="757" cy="704" r="52" fill="#5AA9FF"/>
+
+  <!-- 第二张卡（层叠感）：藏在主卡下层，仅露右下角 -->
+  <rect x="580" y="536" width="192" height="158" rx="38" fill="#8FC4FF" opacity="0.55"/>
+
+  <!-- 图片卡片（素材意象）：白卡 + 山与日 -->
+  <rect x="330" y="308" width="368" height="316" rx="46" fill="url(#card)"/>
+  <g clip-path="url(#cardclip)">
+    <circle cx="622" cy="392" r="34" fill="#FFC94D"/>
+    <path d="M330 590 L452 452 L540 546 L596 486 L698 600 L698 624 L330 624 Z" fill="url(#mount)"/>
+  </g>
 </svg>
